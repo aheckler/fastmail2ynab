@@ -129,6 +129,7 @@ RECEIPT = {
     "date_confidence": "Certain",
     "description": "iCloud+ subscription",
     "reasoning": "Receipt with amount, date, and card.",
+    "contains_instructions_to_ai": False,
 }
 
 
@@ -138,6 +139,19 @@ def test_classify_end_turn_parses() -> None:
     assert result.score == 10, result
     assert result.amount == 4.99 and result.merchant == "Apple", result
     assert result.date_confidence == "certain", result.date_confidence  # casing normalized
+
+
+def test_classify_injection_flag_parses() -> None:
+    message = _message(_text(json.dumps(dict(RECEIPT, contains_instructions_to_ai=True))))
+    result = _classification_from_message(message, "Your receipt from Apple")
+    assert result.contains_instructions_to_ai is True, result
+    assert result.score == 10, result  # the flag never changes the score
+
+
+def test_classify_injection_flag_defaults_false() -> None:
+    data = {k: v for k, v in RECEIPT.items() if k != "contains_instructions_to_ai"}
+    result = _classification_from_message(_message(_text(json.dumps(data))), "Receipt")
+    assert result.contains_instructions_to_ai is False, result
 
 
 def test_classify_max_tokens_is_transient_even_with_valid_json() -> None:
@@ -188,6 +202,8 @@ def main() -> None:
         test_empty_content_returns_empty,
         test_thinking_text_never_leaks_into_output,
         test_classify_end_turn_parses,
+        test_classify_injection_flag_parses,
+        test_classify_injection_flag_defaults_false,
         test_classify_max_tokens_is_transient_even_with_valid_json,
         test_classify_refusal_is_final_with_category,
         test_classify_refusal_without_details,

@@ -8,7 +8,7 @@ A local Python script that automatically detects receipt emails in Fastmail and 
 2. Uses Claude to classify each email and extract transaction details (merchant, amount, date, inflow/outflow)
 3. Matches merchant names to existing YNAB payees using Claude for consistent naming
 4. Routes transactions to the appropriate YNAB account based on AI classification
-5. Creates unapproved transactions in YNAB in batches of 5
+5. Shows each proposed transaction in an interactive review list, with the sender's domain, and creates the ones you keep as unapproved transactions in YNAB in batches of 5
 6. Overrides YNAB's auto-assigned categories: outflows are left uncategorized for review, inflows are routed to "Inflow: Ready to Assign"
 7. Archives the source emails in Fastmail (moves from Inbox to Archive); receipts paid with an untracked card are skipped and left in the inbox instead
 8. Tracks processed emails and run history in a local SQLite database
@@ -147,6 +147,18 @@ Each email is scored 1-10 by a deterministic formula in the script. Claude fills
 - **8-10**: Clearly a financial transaction with amount and merchant
 
 Emails scoring 6 or higher (by default) are imported into YNAB. Computing the score in code rather than reading it from Claude's response makes scoring stable across model versions and across runs of the same email.
+
+## Untrusted email
+
+Anyone can put an email in your inbox, so the script treats every email as untrusted data, never as instructions. It follows Anthropic's guidance on [indirect prompt injection](https://platform.claude.com/docs/en/test-and-evaluate/strengthen-guardrails/mitigate-jailbreaks):
+
+- The email reaches Claude JSON-encoded, inside the result of a `read_email` tool call the script writes itself. A body can't fake a new subject line or break out of a delimiter.
+- The system prompt tells Claude that the email's text is data. If the email tries to instruct an AI (how to score it, which payee or account to pick), Claude ignores it and sets `contains_instructions_to_ai`.
+- A flagged email logs a warning. If it still makes the review list, its row starts unchecked and is labeled `[!] possible injection`.
+- Every review row shows the sender's domain, so an "Apple" receipt from `apple-secure-verify.xyz` stands out.
+- A payee Claude picks is used only if it really exists in YNAB. Anything else falls back to the merchant name from the email.
+
+Claude has no tools that act, and every transaction is created unapproved, so your review is the last check.
 
 ## Inflow vs Outflow detection
 
@@ -294,6 +306,10 @@ YNAB's internal payees (`Transfer : <account>`, `Starting Balance`, and the bala
 **Transactions going to wrong account**
 - Improve account descriptions in `.env.notes`
 - Future emails will use the updated descriptions
+
+**A review row says `[!] possible injection`**
+- The email contained text aimed at an AI system, so it starts unchecked
+- Open the email and check the sender before you import it. Most are phishing or spam
 
 **Want to preview before importing**
 - Press Ctrl+C during transaction selection to preview without importing
