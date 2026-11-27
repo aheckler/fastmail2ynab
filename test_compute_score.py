@@ -27,7 +27,7 @@ from fastmail2ynab import CHECKLIST_WEIGHTS, compute_score
 
 def _checklist(**overrides: bool) -> dict[str, bool]:
     """Build an all-False checklist with named keys flipped to True."""
-    base = {key: False for key in CHECKLIST_WEIGHTS}
+    base = dict.fromkeys(CHECKLIST_WEIGHTS, False)
     base.update(overrides)
     return base
 
