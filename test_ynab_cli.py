@@ -535,11 +535,12 @@ def _run_import(
     fake: FakeYnab,
     merchants: list[str],
     select: Callable = lambda pending, rows: pending,
+    amounts: dict[str, float] | None = None,
 ) -> tuple[list[str], list[str], list[str]]:
     """A whole run with everything but the ynab layer stubbed.
 
     The email dated 2026-12-20 for merchants[n] is for n + 1 dollars. select stands
-    in for the review list.
+    in for the review list. amounts replaces the amount of some emails.
 
     Returns (processed email IDs, archived email IDs, log lines).
     """
@@ -553,6 +554,8 @@ def _run_import(
         )
         for i, (e, m) in enumerate(zip(emails, merchants, strict=True))
     }
+    for email_id, amount in (amounts or {}).items():
+        results[email_id].amount = amount
     archived: list[str] = []
     lines: list[str] = []
     handler = logging.Handler()
@@ -656,6 +659,16 @@ def test_whole_run_stops_before_review_if_ynab_cannot_be_read() -> None:
             else:
                 raise AssertionError(f"kept going after {command} failed")
         assert not reviewed and not fake.sent()
+
+
+def test_an_absurd_amount_skips_one_email_not_the_run() -> None:
+    for absurd in (float("inf"), float("nan"), 1e30, -1e30):
+        with fake_ynab() as fake:
+            processed, archived, lines = _run_import(
+                fake, ["Apple", "Bakery"], amounts={"m0": absurd}
+            )
+        assert processed == ["m0", "m1"] and archived == ["m1"], absurd
+        assert any("Impossible amount" in line for line in lines), lines
 
 
 def test_window_never_starts_in_the_future() -> None:

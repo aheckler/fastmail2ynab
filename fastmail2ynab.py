@@ -2199,6 +2199,9 @@ READY_TO_ASSIGN_NAME = "Inflow: Ready to Assign"
 
 TRANSACTION_MEMO = "Imported by fastmail2ynab"
 
+# An amount this large in dollars, or larger, came from a broken or hostile email.
+MAX_AMOUNT = 1_000_000_000
+
 # Exit codes the ynab command documents (`ynab help exit-codes`).
 YNAB_EXIT_USAGE = 2
 YNAB_EXIT_TEMPORARY = 5
@@ -3129,6 +3132,16 @@ def _process_emails_impl(force: bool):
             # Skip if Claude couldn't extract an amount
             if result.amount is None:
                 log.debug("  Missing amount, skipping")
+                non_receipt_emails.append(email.id)
+                continue
+
+            # Skip an amount no real receipt has. Every amount is converted before the
+            # review list, so one that can't be (infinity, say) would end the run,
+            # and the next one too. NaN also fails this comparison.
+            if not abs(result.amount) < MAX_AMOUNT:
+                log.warning(
+                    "  Impossible amount (%s), skipping: %s", result.amount, email.subject[:50]
+                )
                 non_receipt_emails.append(email.id)
                 continue
 
