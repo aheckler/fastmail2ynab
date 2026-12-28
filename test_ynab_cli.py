@@ -29,6 +29,7 @@ import sqlite3
 import subprocess
 import tempfile
 from collections.abc import Callable, Iterator
+from datetime import date, timedelta
 from pathlib import Path
 
 import fastmail2ynab as fm
@@ -52,6 +53,8 @@ class FakeYnab:
         self.after_create: dict | None = None  # error after YNAB saved the rows
         self.ops: dict[str, dict] = {}
         self.made_payees: set[str] = set()  # refused writes that had already made a payee
+        self.existing: list[dict] = []  # what `tx list` answers
+        self.scheduled: list[dict] = []  # what `scheduled list` answers
 
     def __call__(self, command, *, input, env, **_kwargs):
         assert command[: len(fm.YNAB_CLI)] == list(fm.YNAB_CLI)
@@ -81,14 +84,19 @@ class FakeYnab:
                 {"id": "p-xfer", "name": "Transfer : Savings", "transfer_account_id": "a-2"},
                 {"id": "p-start", "name": "Starting Balance", "transfer_account_id": None},
             ]
+        if args[:2] == ["tx", "list"]:
+            assert len(args) == 3 and args[2].startswith("--since="), args
+            return self.existing
+        if args == ["scheduled", "list"]:
+            return self.scheduled
         if args[:2] == ["ops", "show"]:
             undo = {"action": "delete_payees"} if args[2] in self.made_payees else None
             return {"op_id": args[2], "result": self.ops[args[2]], "undo": undo}
         assert args[-1] == "--yes", args
         op_id = f"op-{len(self.ops) + 1}"
         if args[:2] == ["scheduled", "create"]:
-            flags = dict(a.removeprefix("--").partition("=")[::2] for a in args[2:])
-            row = {k.replace("-", "_"): v for k, v in flags.items()}
+            flags = [a.removeprefix("--").partition("=") for a in args[2:]]
+            row = {name.replace("-", "_"): value for name, _, value in flags}
             made = self.make(row, f"s-{op_id}")
             result = {"outcome": "created", "scheduled_transaction": made}
         else:
@@ -99,8 +107,10 @@ class FakeYnab:
                     raise Refused({"exit_code": 2, "message": f"stdin row {n}: bad amount"})
             result = {"outcome": "created", "transactions": []}
             for n, row in enumerate(rows, 1):
-                import_id = row["import_id"]
-                if import_id in self.used_import_ids:
+                import_id = row.get("import_id")
+                if import_id is None:
+                    result["transactions"].append(self.make(row, f"t-plain-{op_id}-{n}"))
+                elif import_id in self.used_import_ids:
                     result.setdefault("duplicates", []).append(
                         {"row": f"row {n}", "import_id": import_id}
                     )
@@ -437,8 +447,99 @@ def test_old_payee_cache_is_dropped_and_markers_kept() -> None:
     assert keys == ["cache_backfill_checklist_v2"], keys
 
 
-def _run_import(fake: FakeYnab, merchants: list[str]) -> tuple[list[str], list[str], list[str]]:
+def _in_ynab(amount: int, payee: str, day: str = "2026-12-19", **extra) -> dict:
+    """One row as `ynab tx list` gives it, typed by hand unless extra says otherwise."""
+    row = {
+        "date": day,
+        "amount": amount,
+        "payee_name": payee,
+        "account_id": "a-1",
+        "account_name": "YNAB Card",
+        "transfer_account_id": None,
+        "import_id": None,
+        "matched_transaction_id": None,
+    }
+    return {**row, **extra}
+
+
+def _in_schedule(amount: int, payee: str, day: str, **extra) -> dict:
+    """One row as `ynab scheduled list` gives it."""
+    row = _in_ynab(amount, payee, **extra)
+    del row["date"], row["import_id"], row["matched_transaction_id"]
+    return {**row, "date_next": day}
+
+
+def test_load_existing_rows() -> None:
+    with fake_ynab() as fake:
+        fake.existing = [
+            _in_ynab(-1000, "Apple"),
+            _in_ynab(-2000, "Apple", import_id="recon-1"),
+            _in_ynab(-3000, "Apple", matched_transaction_id="t-9"),
+            _in_ynab(-4000, None),  # type: ignore[arg-type]  # YNAB allows a blank payee
+        ]
+        fake.scheduled = [
+            _in_schedule(-5000, "Transfer : Savings", "2027-01-05", transfer_account_id="a-2")
+        ]
+        rows = fm.load_existing_rows(date(2026, 12, 10))
+    assert fake.calls[0][0] == ["tx", "list", "--since=2026-12-10"]
+    assert [r.can_absorb for r in rows] == [True, False, False, True, True, True]
+    assert rows[3].payee == ""
+    # A scheduled transfer is listed once, but it will touch both accounts.
+    assert [(r.account_id, r.account, r.payee, r.amount) for r in rows[4:]] == [
+        ("a-1", "YNAB Card", "Transfer : Savings", -5000),
+        ("a-2", "Savings", "Transfer : YNAB Card", 5000),
+    ]
+    assert all(r.is_scheduled and r.is_transfer for r in rows[4:])
+
+
+def test_separate_transaction_has_no_import_id() -> None:
+    with fake_ynab() as fake:
+        payees = dict(PAYEES)
+        write = fm.create_separately(_txn(1, "Bakery", import_id=None), payees)
+    [[row]] = fake.sent()
+    assert "import_id" not in row, row
+    assert (row["cleared"], row["approved"], row["uncategorized"]) == ("uncleared", False, True)
+    assert _statuses(write) == [("e1", "created", "t-plain-op-2-1")]
+    assert write.op_ids == ["op-2"]
+    assert payees["Bakery"] == "p-new-Bakery"
+
+
+def test_separate_transaction_timeout_warns_it_may_exist() -> None:
+    lines: list[str] = []
+    handler = logging.Handler()
+    handler.emit = lambda record: lines.append(record.getMessage())  # type: ignore[method-assign]
+    fm.log.addHandler(handler)
+    try:
+        with fake_ynab() as fake:
+            fake.fail["tx create"] = OUTAGE
+            write = fm.create_separately(_txn(1, import_id=None), dict(PAYEES))
+    finally:
+        fm.log.removeHandler(handler)
+    assert _statuses(write) == [("e1", "unsent", None)] and write.stopped
+    assert any("may have been created anyway" in line for line in lines), lines
+
+
+def test_separate_transaction_refused_or_unconfirmed_is_a_failure() -> None:
+    with fake_ynab() as fake:
+        fake.bad.add("1.00")
+        write = fm.create_separately(_txn(1, import_id=None), dict(PAYEES))
+        assert _statuses(write) == [("e1", "failed", None)] and not write.stopped
+        fake.bad.clear()
+        fake.ops["op-lost"] = {"outcome": "created", "transactions": [], "missing": ["row 1"]}
+        fake.fail["tx create"] = {"exit_code": 1, "message": "no answer", "op_id": "op-lost"}
+        write = fm.create_separately(_txn(1, import_id=None), dict(PAYEES))
+        assert _statuses(write) == [("e1", "failed", None)] and not write.stopped
+
+
+def _run_import(
+    fake: FakeYnab,
+    merchants: list[str],
+    select: Callable = lambda pending, rows: pending,
+) -> tuple[list[str], list[str], list[str]]:
     """A whole run with everything but the ynab layer stubbed.
+
+    The email dated 2026-12-20 for merchants[n] is for n + 1 dollars. select stands
+    in for the review list.
 
     Returns (processed email IDs, archived email IDs, log lines).
     """
@@ -463,7 +564,7 @@ def _run_import(fake: FakeYnab, merchants: list[str]) -> tuple[list[str], list[s
         "check_api_health": lambda token: None,
         "fetch_recent_emails": lambda token: emails,
         "classify_email": lambda email, *_: results[email.id],
-        "select_transactions_interactive": lambda pending, rows: pending,
+        "select_transactions_interactive": select,
         "archive_fastmail_emails": lambda token, ids: archived.extend(ids) or len(ids),
     }
     real = {name: getattr(fm, name) for name in [*stubs, "DB_PATH"]}
@@ -501,6 +602,79 @@ def test_whole_run_leaves_unsent_and_bad_emails_for_next_time() -> None:
         fake.bad.add("2.00")
         processed, archived, _ = _run_import(fake, ["Apple", "Bakery"])
     assert processed == archived == ["m0"]
+
+
+def test_whole_run_starts_a_duplicate_unchecked() -> None:
+    seen: dict[str, fm.ReviewRow] = {}
+
+    def review(pending, rows):
+        seen.update(rows)
+        return [t for t in pending if not rows[t.email_id].likely_duplicate]
+
+    with fake_ynab() as fake:
+        fake.existing = [_in_ynab(-1000, "Apple", import_id="recon-1")]
+        processed, archived, lines = _run_import(fake, ["Apple", "Bakery"], review)
+    assert seen["m0"].duplicate == "already in YNAB: Dec 19, Apple, $1.00"
+    assert seen["m0"].likely_duplicate and not seen["m1"].duplicate
+    assert processed == ["m0", "m1"] and archived == ["m1"]
+    assert any(line.startswith("1 likely duplicate(s)") for line in lines), lines
+    assert any("Duplicate check: likely, left out: Apple" in line for line in lines), lines
+
+
+def test_whole_run_keeps_a_lookalike_from_being_merged() -> None:
+    with fake_ynab() as fake:
+        # $1.00 has a hand-entered lookalike, $2.00 a scheduled one, and $3.00 none.
+        fake.existing = [_in_ynab(-1000, "Duke Energy")]
+        fake.scheduled = [_in_schedule(-2000, "Duke Energy", "2026-12-30")]
+        processed, archived, lines = _run_import(fake, ["Apple", "Bakery", "Cafe"])
+    assert processed == sorted(archived) == ["m0", "m1", "m2"]
+    # The one with an import_id goes first; then the others, one per command.
+    assert [[row["outflow"] for row in rows] for rows in fake.sent()] == [
+        ["3.00"],
+        ["1.00"],
+        ["2.00"],
+    ]
+    assert ["import_id" in rows[0] for rows in fake.sent()] == [True, False, False]
+    assert any("Keeping Apple separate" in line for line in lines), lines
+    assert any("3 added" in line for line in lines), lines
+
+
+def test_whole_run_stops_before_review_if_ynab_cannot_be_read() -> None:
+    reviewed: list[bool] = []
+
+    def review(pending, _rows):
+        reviewed.append(True)
+        return pending
+
+    for command in ("tx list", "scheduled list"):
+        with fake_ynab() as fake:
+            fake.fail[command] = OUTAGE
+            try:
+                _run_import(fake, ["Apple"], review)
+            except SystemExit as e:
+                assert e.code == 1
+            else:
+                raise AssertionError(f"kept going after {command} failed")
+        assert not reviewed and not fake.sent()
+
+
+def test_window_never_starts_in_the_future() -> None:
+    today = fm.local_today()
+    for days, expected in ((60, today), (3, today - timedelta(days=7))):
+        with fake_ynab() as fake:
+            due = (today + timedelta(days=days)).isoformat()
+            fm.load_existing_rows_or_exit([_txn(1, date=due, import_id=None, is_scheduled=True)])
+        assert fake.calls[0][0][2] == f"--since={expected.isoformat()}"
+
+
+def test_a_scheduled_lookalike_in_the_same_run_is_a_merge_risk() -> None:
+    due = (fm.local_today() + timedelta(days=5)).isoformat()
+    pending = [
+        _txn(1, "Apple", 9.0, date=fm.local_today().isoformat()),
+        _txn(2, "Duke Energy", 9.0, date=due, import_id=None, is_scheduled=True),
+    ]
+    risk = fm.merge_risk(pending[0], [fm._as_existing(pending[1], "Card")])
+    assert risk is not None and risk.is_scheduled
 
 
 def main() -> None:

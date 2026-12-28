@@ -45,11 +45,12 @@ To test the CLI:
 uv run fastmail2ynab.py --help
 ```
 
-Eight test files run standalone, no pytest needed. Each has its own PEP 723 header, which must list every dependency `fastmail2ynab.py` imports — including `claude-preflight` and its `[tool.uv.sources]` path entry. Adding an import to the script without updating all eight headers breaks them with `ModuleNotFoundError`.
+Nine test files run standalone, no pytest needed. Each has its own PEP 723 header, which must list every dependency `fastmail2ynab.py` imports — including `claude-preflight` and its `[tool.uv.sources]` path entry. Adding an import to the script without updating all nine headers breaks them with `ModuleNotFoundError`.
 
 ```bash
 uv run test_compute_score.py     # score is a pure function of the checklist
 uv run test_ynab_cli.py          # the ynab layer against a fake `ynab`: rows sent, every failure path, payees, whole runs
+uv run test_duplicates.py        # what counts as a duplicate, and which rows go to YNAB without an import_id
 uv run test_dates.py             # dates are local, not UTC (evening emails and evening runs)
 uv run test_secrets_loader.py    # Keychain loader + config.json reader contract
 uv run test_response_parsing.py  # text read by block type; refusal/max_tokens/parse-failure handling
@@ -88,23 +89,43 @@ What each outcome means:
 | Outcome | What the run does |
 |---|---|
 | `created` | Marks the email processed and archives it |
-| `matched`: YNAB merged it into a row entered by hand | Same. That row keeps its category, and undo leaves it alone |
+| `matched`: YNAB merged it into another transaction | Same. That row keeps its payee, and undo leaves it alone. Rare, since `merge_risk()` heads these off |
 | `duplicate`: the `import_id` is already used on the account (exit 6) | Marks it processed, counts it as already in YNAB |
 | `failed`: refused, or missing from YNAB's answer | Counts an error, leaves the email for the next run |
 | `unsent`: outage, rate limit, token, or failed backup | Stops writing, leaves the emails for the next run |
 
 - One bad row fails a whole batch (`YnabCliError.is_bad_row`: exit 2 before anything was sent, or a 400 or 404 from YNAB). The batch is then retried one row at a time, after reloading payees, since ynab-cli may have made the new ones already. If it did, the refused write's op ID is printed too, because only that one can undo them.
 - A write can fail after YNAB saved it. The error then carries an `op_id`, and `ynab ops show OP_ID` has the `result`. `_write_ynab()` reads it, so those rows still count as imported.
-- Regular transactions go before scheduled ones. After a timeout, `import_id` makes sending a regular one again safe. A scheduled one has no such ID, so the run warns to check YNAB first.
+- Transactions with an `import_id` go first, in batches. After a timeout, that ID makes sending one again safe. Then come regular ones without it (`create_separately()`), then scheduled ones (`create_scheduled()`), one per command. Nothing stops a second copy of those, so after a timeout the run warns to check YNAB first.
 - Each run ends by printing `ynab ops undo OP_ID` for every write. Undo removes the YNAB rows. The emails stay archived and processed.
+
+## The duplicate check
+
+Two separate problems, both about transactions that look alike:
+
+**1. Suggesting what YNAB already has.** Right before the review list, `load_existing_rows()` reads YNAB's transactions and scheduled transactions (two requests), and `find_duplicates()` compares each suggestion with them. If that read fails, the run stops before the review: a list with no warnings would look like a clean one.
+
+- **Likely duplicate, starts unchecked:** same account, within 10 days (`LOOKALIKE_WINDOW_DAYS`), and either the same amount and payee, or a transfer of the same size in either direction.
+- **Possible duplicate, stays checked with a note:** the same amount within 10 days, but a different payee or account.
+- **Two emails in one run:** the likely rule also compares suggestions with each other. One copy stays checked: the one whose payee YNAB already has, otherwise the first listed. A row flagged as a possible injection never counts as the copy to keep.
+
+The reason goes on its own line under the row, because a narrow terminal cuts off long labels. Nothing is hidden. After the review, a `Duplicate check:` DEBUG line per match says whether it was imported, as evidence for hiding the certain ones later.
+
+The rule comes from a backtest on June to December 2026: it unchecks 62 of the 125 rows Adam unchecked himself, and 1 of 317 real imports. Don't let a matching date and amount uncheck a row with a different payee. That catches 10 more, but separate purchases on one day do cost the same.
+
+**2. YNAB merging separate transactions.** A create with an `import_id` counts as an import. YNAB merges it into any plain transaction (no `import_id`, nothing merged into it yet), transfers included, with the same account and amount within 10 days, **whatever the payee**, and the import disappears. A scheduled transaction does the same to an earlier import when the web app enters it. Leaving out the `import_id` prevents both (all tested live on 2026-12-28; see gotcha 16 and DC01 to DC07 in ynab-cli's `docs/reference.md`). So `merge_risk()` looks for such a lookalike for each row still selected, and that row goes without an `import_id`. The cost: selecting a true duplicate now makes a second transaction instead of a quiet merge.
+
+Known gaps: amounts that differ (tips, split shipments) never match, and a lookalike scheduled after the import can still absorb it.
 
 ## Key Data Structures
 
 - `Account`: name, ynab_id, notes, default, skip (for multi-account routing; `skip` marks an untracked card, and `ynab_id` is `None` for skip accounts)
 - `Email`: id, subject, from_email, received_at, body
 - `ClassificationResult`: score (1-10), is_inflow, merchant, amount, currency (3-letter ISO code; non-USD values cause the email to be skipped), date, date_confidence ("certain"/"likely"/None), description, reasoning, account_name, checklist, contains_instructions_to_ai (possible prompt injection; never affects the score)
-- `ReviewRow`: date, payee, amount, is_inflow, score, account, sender_domain, flagged, new_payee (one row of the review list and the post-import summary; `_review_label()` renders it)
-- `PendingTransaction`: email_id, account_id, amount, date, payee_name, memo, import_id, is_inflow, is_scheduled (used for batch creation and scheduled transactions)
+- `ReviewRow`: date, payee, amount, is_inflow, score, account, sender_domain, flagged, new_payee, duplicate, likely_duplicate (one row of the review list and the post-import summary; `_review_label()` renders it)
+- `PendingTransaction`: email_id, account_id, amount, date, payee_name, memo, import_id (None for a scheduled transaction or one with a merge risk), is_inflow, is_scheduled (used for batch creation and scheduled transactions)
+- `ExistingRow`: a transaction to compare against, from YNAB or this run (amount in signed milliunits; `can_absorb` means YNAB could merge an import into it)
+- `DuplicateMatch`: reason, likely
 - `YnabWrite` / `YnabOutcome`: what one create call did, with one outcome per transaction in the order given, the op IDs to undo, and whether to stop writing
 
 ### Classification Checklist

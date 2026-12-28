@@ -30,6 +30,8 @@ The workflow:
     - Treat every email as untrusted: it goes to Claude JSON-encoded in a
       tool_result, and an email that tries to instruct the AI is flagged and
       starts unchecked in the review list (which shows each sender's domain)
+    - Compare each transaction with what YNAB already has: a likely duplicate
+      starts unchecked in the review list, and any lookalike is named
     - Create an unapproved transaction in YNAB (or scheduled transaction for
       future-dated bills with high confidence)
     - Skip receipts paid with an untracked card (a config.json account marked
@@ -87,7 +89,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, NoReturn
 
 # Third-party
 import anthropic
@@ -611,7 +613,9 @@ class ReviewRow(NamedTuple):
     sender_domain is shown so a lookalike sender (an "Apple" receipt from
     apple-secure-verify.xyz) stands out; flagged marks an email Claude saw
     trying to instruct it, which starts unchecked in the review list. new_payee
-    marks a payee YNAB doesn't have yet, which importing would create.
+    marks a payee YNAB doesn't have yet, which importing would create. duplicate
+    says which transaction this one looks like, if any; when likely_duplicate is
+    also set, the row starts unchecked.
     """
 
     date: str
@@ -623,6 +627,8 @@ class ReviewRow(NamedTuple):
     sender_domain: str
     flagged: bool
     new_payee: bool = False
+    duplicate: str = ""
+    likely_duplicate: bool = False
 
 
 @dataclass
@@ -639,7 +645,8 @@ class PendingTransaction:
         date: Transaction date in YYYY-MM-DD format.
         payee_name: Merchant or source name.
         memo: Optional memo/notes for the transaction.
-        import_id: Unique ID for YNAB deduplication (not used for scheduled).
+        import_id: Unique ID for YNAB deduplication. None for a scheduled
+            transaction, and for one YNAB might otherwise merge into a lookalike.
         is_inflow: True for money received, False for money spent.
         is_scheduled: True for scheduled transactions (future dates).
     """
@@ -1568,15 +1575,36 @@ def check_api_health(fastmail_token: str) -> None:
         sys.exit(1)
 
 
+def _exit_without_ynab(what: str, error: "YnabCliError") -> NoReturn:
+    """End the run because something couldn't be read from YNAB."""
+    log.error("Can't read %s from YNAB: %s", what, error)
+    if error.exit_code == YNAB_EXIT_TEMPORARY:
+        log.error("Check https://status.ynab.com for service status.")
+    sys.exit(1)
+
+
 def load_payees_or_exit() -> dict[str, str]:
     """Read YNAB's payees, or end the run: without YNAB there's nothing to import into."""
     try:
         return load_payees()
     except YnabCliError as e:
-        log.error("Can't read payees from YNAB: %s", e)
-        if e.exit_code == YNAB_EXIT_TEMPORARY:
-            log.error("Check https://status.ynab.com for service status.")
-        sys.exit(1)
+        _exit_without_ynab("payees", e)
+
+
+def load_existing_rows_or_exit(pending: list[PendingTransaction]) -> "list[ExistingRow]":
+    """Read the YNAB transactions that pending ones could duplicate, or end the run.
+
+    Reviewing without the duplicate check would look like a clean bill of health,
+    so a failed read stops here. Nothing pending is marked processed, and the
+    classifications are cached, so the next run gets back here quickly.
+    """
+    earliest = min(date.fromisoformat(txn.date) for txn in pending)
+    # The ynab command refuses a window that starts in the future.
+    since = min(earliest - timedelta(days=LOOKALIKE_WINDOW_DAYS), local_today())
+    try:
+        return load_existing_rows(since)
+    except YnabCliError as e:
+        _exit_without_ynab("existing transactions", e)
 
 
 # =============================================================================
@@ -2125,6 +2153,8 @@ def _classification_from_message(
 #
 # The import_id is our key to preventing duplicates. We generate it from
 # the email ID, so re-running the script won't create duplicate transactions.
+# It also makes YNAB treat the transaction as an import, which it may merge into
+# another one, so merge_risk() decides when to leave it out.
 # =============================================================================
 
 
@@ -2291,6 +2321,80 @@ def load_payees() -> dict[str, str]:
         if name and not payee.get("transfer_account_id") and not is_internal_payee(name):
             payees.setdefault(name, payee["id"])
     return payees
+
+
+# How far apart two dates can be for transactions to count as lookalikes. It's also
+# how far YNAB looks when it merges an import into another transaction (tested
+# 2026-12-28: 10 days merges, 11 doesn't, in either direction).
+LOOKALIKE_WINDOW_DAYS = 10
+
+TRANSFER_PAYEE_PREFIX = "Transfer : "
+
+
+class ExistingRow(NamedTuple):
+    """A transaction to compare pending ones against.
+
+    amount is in YNAB's milliunits, negative for money out. can_absorb means YNAB
+    would merge an import with the same account and amount into this one.
+    """
+
+    date: date
+    amount: int
+    payee: str
+    account_id: str
+    account: str
+    is_transfer: bool
+    is_scheduled: bool
+    can_absorb: bool
+
+
+def load_existing_rows(since: date) -> list[ExistingRow]:
+    """Read YNAB's transactions from `since` on, and everything scheduled.
+
+    A scheduled transaction that has come due stays on the scheduled list until
+    someone opens the YNAB web app, so the transaction list alone would miss it.
+
+    Raises:
+        YnabCliError: If YNAB can't be read.
+    """
+    existing = [
+        ExistingRow(
+            date=date.fromisoformat(t["date"]),
+            amount=t["amount"],
+            payee=t["payee_name"] or "",
+            account_id=t["account_id"],
+            account=t["account_name"],
+            is_transfer=bool(t["transfer_account_id"]),
+            is_scheduled=False,
+            # An import never merges into another import, or into a transaction
+            # that has already absorbed one.
+            can_absorb=not t["import_id"] and not t["matched_transaction_id"],
+        )
+        for t in run_ynab(["tx", "list", f"--since={since.isoformat()}"])
+    ]
+    for s in run_ynab(["scheduled", "list"]):
+        row = ExistingRow(
+            date=date.fromisoformat(s["date_next"]),
+            amount=s["amount"],
+            payee=s["payee_name"] or "",
+            account_id=s["account_id"],
+            account=s["account_name"],
+            is_transfer=bool(s["transfer_account_id"]),
+            is_scheduled=True,
+            can_absorb=True,
+        )
+        existing.append(row)
+        if row.is_transfer:
+            # YNAB lists a scheduled transfer under one of its two accounts only.
+            existing.append(
+                row._replace(
+                    amount=-row.amount,
+                    payee=TRANSFER_PAYEE_PREFIX + row.account,
+                    account_id=s["transfer_account_id"],
+                    account=row.payee.removeprefix(TRANSFER_PAYEE_PREFIX),
+                )
+            )
+    return existing
 
 
 class YnabOutcome(NamedTuple):
@@ -2465,6 +2569,46 @@ def create_transactions(txns: list[PendingTransaction], payees: dict[str, str]) 
     return total
 
 
+def _single_failure(txn: PendingTransaction, error: YnabCliError, what: str) -> YnabWrite:
+    """Report a failed create of one transaction that has no import_id.
+
+    Nothing stops a second copy of these, so a write that may have gone through
+    gets a warning.
+    """
+    if error.is_bad_row:
+        log.error("YNAB refused the %s for '%s': %s", what, txn.payee_name, error)
+        return YnabWrite([YnabOutcome(txn, "failed")], [])
+    if error.op_id:
+        log.warning(
+            "The %s for '%s' on %s may have been created anyway. "
+            "Check YNAB before importing it again.",
+            what,
+            txn.payee_name,
+            txn.date,
+        )
+    return _stopped([txn], error)
+
+
+def create_separately(txn: PendingTransaction, payees: dict[str, str]) -> YnabWrite:
+    """Create one regular transaction with no import_id, so YNAB can't merge it.
+
+    Args:
+        txn: A transaction that merge_risk() found a lookalike for.
+        payees: From load_payees(). A payee made here is added to it.
+    """
+    rows = [{**_ynab_rows([txn], payees)[0], "cleared": "uncleared", "approved": False}]
+    try:
+        result, op_id = _write_ynab(["tx", "create", "--file", "-"], rows)
+    except YnabCliError as e:
+        return _single_failure(txn, e, "transaction")
+    if not result["transactions"]:
+        log.error("YNAB didn't confirm the transaction for '%s'", txn.payee_name)
+        return YnabWrite([YnabOutcome(txn, "failed")], [])
+    [made] = result["transactions"]
+    _learn_payee(payees, made)
+    return YnabWrite([YnabOutcome(txn, "created", made["id"])], [op_id])
+
+
 def create_scheduled(txn: PendingTransaction, payees: dict[str, str]) -> YnabWrite:
     """Create a one-time scheduled transaction for a future date.
 
@@ -2481,21 +2625,144 @@ def create_scheduled(txn: PendingTransaction, payees: dict[str, str]) -> YnabWri
     try:
         result, op_id = _write_ynab(["scheduled", "create", "--frequency=never", *flags])
     except YnabCliError as e:
-        if e.is_bad_row:
-            log.error("YNAB refused the scheduled transaction for '%s': %s", txn.payee_name, e)
-            return YnabWrite([YnabOutcome(txn, "failed")], [])
-        if e.op_id:
-            # Scheduled transactions have no import_id to stop a second copy.
-            log.warning(
-                "The scheduled transaction for '%s' on %s may have been created anyway. "
-                "Check YNAB before importing it again.",
-                txn.payee_name,
-                txn.date,
-            )
-        return _stopped([txn], e)
+        return _single_failure(txn, e, "scheduled transaction")
     made = result["scheduled_transaction"]
     _learn_payee(payees, made)
     return YnabWrite([YnabOutcome(txn, "created", made["id"])], [op_id])
+
+
+# =============================================================================
+# Duplicate Check
+# =============================================================================
+#
+# The same purchase can already be in YNAB: typed by hand, posted by a reconcile,
+# scheduled, or imported from an earlier email. Likely duplicates start unchecked
+# in the review list, with the reason shown. Nothing is hidden or skipped.
+#
+# The rule was chosen by backtesting on past imports. A different payee never
+# unchecks a row, however close the dates: separate purchases often cost the same.
+# =============================================================================
+
+
+class DuplicateMatch(NamedTuple):
+    """What a pending transaction looks like a copy of. Only a likely one starts unchecked."""
+
+    reason: str
+    likely: bool
+
+
+def _as_existing(txn: PendingTransaction, account: str) -> ExistingRow:
+    """A pending transaction in the form that YNAB's own are compared in."""
+    milliunits = int(Decimal(_amount_text(txn.amount)) * 1000)
+    return ExistingRow(
+        date=date.fromisoformat(txn.date),
+        amount=milliunits if txn.is_inflow else -milliunits,
+        payee=txn.payee_name,
+        account_id=txn.account_id,
+        account=account,
+        is_transfer=False,
+        is_scheduled=txn.is_scheduled,
+        can_absorb=txn.is_scheduled,
+    )
+
+
+def _days_apart(a: ExistingRow, b: ExistingRow) -> int:
+    return abs((a.date - b.date).days)
+
+
+def _is_likely_duplicate(new: ExistingRow, old: ExistingRow) -> bool:
+    """Same account and size, close dates, and either the same payee or a transfer.
+
+    A transfer matches in either direction: the email about a card payment reads
+    as money out, while YNAB shows money arriving on the card.
+    """
+    if new.account_id != old.account_id or _days_apart(new, old) > LOOKALIKE_WINDOW_DAYS:
+        return False
+    if old.is_transfer:
+        return abs(new.amount) == abs(old.amount)
+    return new.amount == old.amount and new.payee.casefold() == old.payee.casefold()
+
+
+def _describe(row: ExistingRow) -> str:
+    """A transaction in a few words, such as "Dec 21, Corner Market, $12.34"."""
+    amount = Decimal(abs(row.amount)) / 1000
+    return f"{row.date:%b} {row.date.day}, {row.payee or 'no payee'}, ${amount:.2f}"
+
+
+def _match_in_ynab(new: ExistingRow, existing: list[ExistingRow]) -> DuplicateMatch | None:
+    """The closest lookalike in YNAB, preferring a likely duplicate."""
+    likely = [old for old in existing if _is_likely_duplicate(new, old)]
+    if likely:
+        old = min(likely, key=lambda row: _days_apart(new, row))
+        where = "scheduled in YNAB" if old.is_scheduled else "already in YNAB"
+        return DuplicateMatch(f"{where}: {_describe(old)}", likely=True)
+    possible = [
+        old
+        for old in existing
+        if old.amount == new.amount and _days_apart(new, old) <= LOOKALIKE_WINDOW_DAYS
+    ]
+    if possible:
+        old = min(possible, key=lambda row: _days_apart(new, row))
+        where = "same amount scheduled in YNAB" if old.is_scheduled else "same amount in YNAB"
+        return DuplicateMatch(f"{where}: {_describe(old)}, {old.account}", likely=False)
+    return None
+
+
+def find_duplicates(
+    pending: list[PendingTransaction],
+    rows: dict[str, ReviewRow],
+    existing: list[ExistingRow],
+) -> dict[str, DuplicateMatch]:
+    """Find the pending transactions that look like ones already in YNAB, or like each other.
+
+    When two emails in this run look like one purchase, one copy stays checked:
+    the one whose payee YNAB already has, otherwise the first listed. An email
+    flagged as a possible injection starts unchecked anyway, so it never counts
+    as the copy to keep.
+
+    Args:
+        pending: The transactions about to be reviewed.
+        rows: Their review rows, by email ID.
+        existing: From load_existing_rows().
+
+    Returns:
+        A match by email ID, for each transaction that has one.
+    """
+    matches: dict[str, DuplicateMatch] = {}
+    kept: list[ExistingRow] = []
+    for txn in sorted(pending, key=lambda txn: rows[txn.email_id].new_payee):
+        row = rows[txn.email_id]
+        new = _as_existing(txn, row.account)
+        match = _match_in_ynab(new, existing)
+        if match is None or not match.likely:
+            twin = next((old for old in kept if _is_likely_duplicate(new, old)), None)
+            if twin:
+                match = DuplicateMatch(f"same as another row here: {_describe(twin)}", likely=True)
+        if match:
+            matches[txn.email_id] = match
+        if not row.flagged and not (match and match.likely):
+            kept.append(new)
+    return matches
+
+
+def merge_risk(txn: PendingTransaction, others: list[ExistingRow]) -> ExistingRow | None:
+    """The transaction YNAB would merge this one with if it had an import_id, or None.
+
+    YNAB merges an import into any plain transaction, transfers included, with the
+    same account and amount within 10 days, whatever the payee. The import then
+    disappears. A scheduled transaction does the same to an earlier import when it
+    comes due. Without an import_id, neither happens (tested 2026-12-28).
+    """
+    new = _as_existing(txn, "")
+    for old in others:
+        if (
+            old.can_absorb
+            and old.account_id == new.account_id
+            and old.amount == new.amount
+            and _days_apart(new, old) <= LOOKALIKE_WINDOW_DAYS
+        ):
+            return old
+    return None
 
 
 # =============================================================================
@@ -2571,6 +2838,7 @@ def choose_payee(result: ClassificationResult, payee_lookup: dict[str, str]) -> 
 
 
 INJECTION_LABEL_PREFIX = "[!] possible injection | "
+DUPLICATE_LINE_PREFIX = "         ^ "
 
 
 def _review_label(row: ReviewRow) -> str:
@@ -2578,6 +2846,9 @@ def _review_label(row: ReviewRow) -> str:
     sign = "+" if row.is_inflow else "-"
     prefix = INJECTION_LABEL_PREFIX if row.flagged else ""
     suffix = " (new payee)" if row.new_payee else ""
+    if row.duplicate:
+        # On its own line, because a narrow terminal cuts off the end of a long one.
+        suffix += f"\n{DUPLICATE_LINE_PREFIX}{row.duplicate}"
     return (
         f"{prefix}{row.date} | {row.payee[:30]:<30} | {sign}${row.amount:.2f} | "
         f"{row.account} | from {row.sender_domain[:30]} (score: {row.score}){suffix}"
@@ -2591,7 +2862,8 @@ def select_transactions_interactive(
     """Show interactive checkbox selection for pending transactions.
 
     Each row shows the sender's domain. A row whose email Claude flagged as
-    trying to instruct it starts unchecked and carries a "[!]" prefix.
+    trying to instruct it starts unchecked and carries a "[!]" prefix. A likely
+    duplicate also starts unchecked, and any lookalike is named below the row.
 
     Args:
         pending: List of pending transactions to select from.
@@ -2635,7 +2907,9 @@ def select_transactions_interactive(
         row = display_data[txn.email_id]
         choices.append(
             questionary.Choice(
-                title=_review_label(row), value=txn.email_id, checked=not row.flagged
+                title=_review_label(row),
+                value=txn.email_id,
+                checked=not (row.flagged or row.likely_duplicate),
             )
         )
 
@@ -2666,13 +2940,14 @@ def process_emails(force: bool = False):
     6. Use transaction date from email, or fall back to email received date
     7. Match merchant to existing YNAB payee for consistent naming
     8. Collect pending transactions for batch creation
-    9. Show interactive selection UI for user to confirm transactions
-    10. Create transactions in YNAB (in batches), and print how to undo them
-    11. Mark emails as processed in our database
+    9. Look for likely duplicates in YNAB and within this run
+    10. Show interactive selection UI for user to confirm transactions
+    11. Create transactions in YNAB (in batches), and print how to undo them
+    12. Mark emails as processed in our database
 
     Cancel (Ctrl+C) during selection to preview without marking emails as processed.
 
-    Step 9 requires a terminal. With no TTY on stdin (a pipe, cron, launchd, or
+    Step 10 requires a terminal. With no TTY on stdin (a pipe, cron, launchd, or
     a non-interactive shell) the script logs a warning and stops there rather
     than importing anything, so it is safe to invoke non-interactively.
 
@@ -2992,6 +3267,17 @@ def _process_emails_impl(force: bool):
         log.info("No transactions to review.")
         return
 
+    # Look for transactions YNAB already has, so they can start unchecked
+    existing = load_existing_rows_or_exit(pending_transactions)
+    duplicate_matches = find_duplicates(pending_transactions, transaction_display_data, existing)
+    for email_id, match in duplicate_matches.items():
+        transaction_display_data[email_id] = transaction_display_data[email_id]._replace(
+            duplicate=match.reason, likely_duplicate=match.likely
+        )
+    likely_count = sum(match.likely for match in duplicate_matches.values())
+    if likely_count:
+        log.info("%d likely duplicate(s) start unchecked; check any that aren't.", likely_count)
+
     original_pending = pending_transactions.copy()
     result = select_transactions_interactive(pending_transactions, transaction_display_data)
 
@@ -3013,26 +3299,52 @@ def _process_emails_impl(force: bool):
     if skipped_count:
         log.info("Marked %d skipped transaction(s) as processed.", skipped_count)
 
+    # A record of how good the duplicate check is: was each match really left out?
+    for email_id, match in duplicate_matches.items():
+        log.debug(
+            "Duplicate check: %s, %s: %s <- %s",
+            "likely" if match.likely else "possible",
+            "imported" if email_id in selected_ids else "left out",
+            transaction_display_data[email_id].payee,
+            match.reason,
+        )
+
     if not pending_transactions:
         log.info("No transactions selected. Marked skipped emails as processed.")
         return
 
-    # Regular transactions go first: if one times out, its import_id makes a second
-    # try on the next run safe. A scheduled transaction has no such protection.
-    regular = [t for t in pending_transactions if not t.is_scheduled]
+    # Every transaction still selected is wanted, lookalike or not, so don't let
+    # YNAB merge one away. A scheduled one selected here can do that too, later.
     scheduled = [t for t in pending_transactions if t.is_scheduled]
+    can_merge = existing + [
+        _as_existing(t, transaction_display_data[t.email_id].account) for t in scheduled
+    ]
+    for txn in pending_transactions:
+        if not txn.is_scheduled and (lookalike := merge_risk(txn, can_merge)):
+            txn.import_id = None
+            log.info(
+                "  Keeping %s separate from a lookalike: %s", txn.payee_name, _describe(lookalike)
+            )
+
+    # Transactions with an import_id go first: if one times out, that ID makes a
+    # second try on the next run safe. The others have no such protection. The order
+    # also matters to YNAB, which can merge an import into a plain one sent earlier.
+    regular = [t for t in pending_transactions if not t.is_scheduled and t.import_id]
+    separate = [t for t in pending_transactions if not t.is_scheduled and not t.import_id]
     log.info(
         "Creating %d transaction(s) in YNAB. If it needs a fresh backup first, this can take "
         "15 seconds or more...",
         len(pending_transactions),
     )
     batches = [regular[i : i + YNAB_BATCH_SIZE] for i in range(0, len(regular), YNAB_BATCH_SIZE)]
-    batches += [[txn] for txn in scheduled]
+    batches += [[txn] for txn in separate + scheduled]
     op_ids: list[str] = []
     unsent = len(pending_transactions)
     for batch in batches:
         if batch[0].is_scheduled:
             write = create_scheduled(batch[0], payees)
+        elif not batch[0].import_id:
+            write = create_separately(batch[0], payees)
         else:
             write = create_transactions(batch, payees)
         op_ids += write.op_ids

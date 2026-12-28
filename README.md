@@ -8,7 +8,7 @@ A local Python script that automatically detects receipt emails in Fastmail and 
 2. Uses Claude to classify each email and extract transaction details (merchant, amount, date, inflow/outflow)
 3. Matches merchant names to existing YNAB payees using Claude for consistent naming
 4. Routes transactions to the appropriate YNAB account based on AI classification
-5. Shows each proposed transaction in an interactive review list, with the sender's domain, and creates the ones you keep as unapproved transactions in YNAB. A row marked `(new payee)` would add a payee to YNAB
+5. Shows each proposed transaction in an interactive review list, with the sender's domain, and creates the ones you keep as unapproved transactions in YNAB. A row marked `(new payee)` would add a payee to YNAB, and a likely duplicate starts unchecked
 6. Overrides YNAB's auto-assigned categories: outflows are left uncategorized for review, inflows are routed to "Inflow: Ready to Assign"
 7. Archives the source emails in Fastmail (moves from Inbox to Archive); receipts paid with an untracked card are skipped and left in the inbox instead
 8. Prints the `ynab ops undo` command that reverses the import
@@ -154,6 +154,23 @@ Each email is scored 1-10 by a deterministic formula in the script. Claude fills
 
 Emails scoring 6 or higher (by default) are imported into YNAB. Computing the score in code rather than reading it from Claude's response makes scoring stable across model versions and across runs of the same email.
 
+## Duplicates
+
+Before the review list, the script compares each transaction with what YNAB already has, scheduled transactions included. A lookalike is named under its row:
+
+```
+[ ] 2026-12-21 | Power Company | -$113.07 | Checking | from power.example.com (score: 10)
+      ^ already in YNAB: Dec 20, Power Company, $113.07
+[X] 2026-12-20 | Corner Market | -$10.00 | Everyday Card | from market.example.com (score: 10)
+      ^ same amount in YNAB: Dec 15, Gas Station, $10.00, Everyday Card
+```
+
+- **Likely duplicates start unchecked.** They're on the same account within 10 days, with the same amount and payee, or they match a transfer of the same size, such as a credit card payment.
+- **Possible duplicates stay checked.** Only the amount and the rough date match.
+- When two emails in one run look like one purchase, one of them stays checked.
+
+Check any row you want to import anyway. It gets its own transaction, even next to a lookalike. Different amounts never match, so a receipt without the tip won't be caught.
+
 ## Untrusted email
 
 Anyone can put an email in your inbox, so the script treats every email as untrusted data, never as instructions. It follows Anthropic's guidance on [indirect prompt injection](https://platform.claude.com/docs/en/test-and-evaluate/strengthen-guardrails/mitigate-jailbreaks):
@@ -297,14 +314,14 @@ YNAB's internal payees (`Transfer : <account>`, `Starting Balance`, and the bala
 **"Could not find Inbox"**
 - Verify your Fastmail token has mail read permissions
 
-**"Can't read payees from YNAB"**
+**"Can't read payees from YNAB" or "Can't read existing transactions from YNAB"**
 - The message says what went wrong and how to fix it. For a token problem, run `ynab auth login`
 - For an outage or a timeout, check [status.ynab.com](https://status.ynab.com) and run the script again later
 
 **"YNAB can't take more transactions right now"**
 - YNAB is down, the hourly request limit is used up, the token was rejected, or the backup ynab-cli takes before writing failed. The message says which
 - Emails that weren't imported stay in the inbox, and the next run offers them again. A regular transaction can't be imported twice this way
-- If it says a scheduled transaction may have been created anyway, check YNAB before you import that one again
+- If it says a transaction may have been created anyway, check YNAB before you import that one again
 
 **"Batch refused; retrying its transactions one at a time"**
 - One transaction in the batch was invalid. The others are still imported, and the log names the one that failed and why
@@ -317,7 +334,8 @@ YNAB's internal payees (`Transfer : <account>`, `Starting Balance`, and the bala
 
 **Duplicate transactions**
 - The `import_id` stops the same email from being imported twice
-- YNAB merges an import into a transaction you entered by hand if the account and amount match and the dates are within 10 days. The run says when that happens
+- A likely duplicate starts unchecked in the review list. See [Duplicates](#duplicates)
+- Left to itself, YNAB merges an import into any hand-entered or scheduled transaction with the same account and amount within 10 days, even for a different payee. The script prevents that by leaving out the `import_id`, and says "Keeping ... separate from a lookalike"
 - If you need to reimport a deleted transaction, use `--force`
 
 **Payee names not matching**

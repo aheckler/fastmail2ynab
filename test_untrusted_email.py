@@ -91,6 +91,14 @@ def test_review_label_marks_a_new_payee() -> None:
     assert "new payee" not in fm._review_label(_row(flagged=False))
 
 
+def test_review_label_names_a_lookalike() -> None:
+    row = _row(flagged=False, new_payee=True)._replace(duplicate="already in YNAB: Nov 26, Apple")
+    first, second = fm._review_label(row).split("\n")
+    assert first.endswith("(new payee)")
+    assert second.strip() == "^ already in YNAB: Nov 26, Apple"
+    assert "\n" not in fm._review_label(_row(flagged=False))
+
+
 def test_flag_survives_cache_round_trip() -> None:
     real_db = fm.DB_PATH
     with tempfile.TemporaryDirectory() as tmp:
@@ -121,6 +129,7 @@ def main() -> None:
         test_review_label_shows_sender,
         test_review_label_flags_injection,
         test_review_label_marks_a_new_payee,
+        test_review_label_names_a_lookalike,
         test_flag_survives_cache_round_trip,
     ]
     for test in tests:
