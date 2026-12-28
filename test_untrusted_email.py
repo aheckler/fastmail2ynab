@@ -60,7 +60,7 @@ def test_sender_domain() -> None:
     assert fm.sender_domain("") == "unknown"
 
 
-def _row(flagged: bool) -> fm.ReviewRow:
+def _row(flagged: bool, new_payee: bool = False) -> fm.ReviewRow:
     return fm.ReviewRow(
         date="2026-11-27",
         payee="Apple",
@@ -70,6 +70,7 @@ def _row(flagged: bool) -> fm.ReviewRow:
         account="Fidelity Card",
         sender_domain="apple-secure-verify.xyz",
         flagged=flagged,
+        new_payee=new_payee,
     )
 
 
@@ -83,6 +84,11 @@ def test_review_label_shows_sender() -> None:
 def test_review_label_flags_injection() -> None:
     label = fm._review_label(_row(flagged=True))
     assert label.startswith(fm.INJECTION_LABEL_PREFIX), label
+
+
+def test_review_label_marks_a_new_payee() -> None:
+    assert fm._review_label(_row(flagged=False, new_payee=True)).endswith("(new payee)")
+    assert "new payee" not in fm._review_label(_row(flagged=False))
 
 
 def test_flag_survives_cache_round_trip() -> None:
@@ -114,6 +120,7 @@ def main() -> None:
         test_sender_domain,
         test_review_label_shows_sender,
         test_review_label_flags_injection,
+        test_review_label_marks_a_new_payee,
         test_flag_survives_cache_round_trip,
     ]
     for test in tests:

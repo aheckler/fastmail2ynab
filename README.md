@@ -8,10 +8,13 @@ A local Python script that automatically detects receipt emails in Fastmail and 
 2. Uses Claude to classify each email and extract transaction details (merchant, amount, date, inflow/outflow)
 3. Matches merchant names to existing YNAB payees using Claude for consistent naming
 4. Routes transactions to the appropriate YNAB account based on AI classification
-5. Shows each proposed transaction in an interactive review list, with the sender's domain, and creates the ones you keep as unapproved transactions in YNAB in batches of 5
+5. Shows each proposed transaction in an interactive review list, with the sender's domain, and creates the ones you keep as unapproved transactions in YNAB. A row marked `(new payee)` would add a payee to YNAB
 6. Overrides YNAB's auto-assigned categories: outflows are left uncategorized for review, inflows are routed to "Inflow: Ready to Assign"
 7. Archives the source emails in Fastmail (moves from Inbox to Archive); receipts paid with an untracked card are skipped and left in the inbox instead
-8. Tracks processed emails and run history in a local SQLite database
+8. Prints the `ynab ops undo` command that reverses the import
+9. Tracks processed emails and run history in a local SQLite database
+
+**It can't run as is outside my setup.** It depends on two private tools: `ynab-cli`, the `ynab` command that does all the work with YNAB, and `claude-preflight`, which checks Claude's status first. The code is public for reference.
 
 ## Setup
 
@@ -23,19 +26,23 @@ brew install uv
 # or: curl -LsSf https://astral.sh/uv/install.sh | sh
 ```
 
-### 2. Store your API credentials in the Keychain
+### 2. Set up ynab-cli
 
-The three secrets live in the macOS login Keychain, under the service
+The script expects version 2.1.0 or later in `~/Code/ynab-cli` (the path is `YNAB_CLI` in the script). ynab-cli keeps its own YNAB token:
+
+```bash
+uv run --project ~/Code/ynab-cli ynab auth login
+```
+
+### 3. Store your API credentials in the Keychain
+
+The two secrets live in the macOS login Keychain, under the service
 `com.aheckler.fastmail2ynab` with the variable name as the account. The script
 reads them at startup with the `security` CLI: silently, with no Touch ID prompt.
 
 **Fastmail:**
 1. Go to Settings -> Privacy & Security -> Integrations -> API tokens
 2. Create a new token with "Mail" read and write access
-
-**YNAB:**
-1. Go to Account Settings -> Developer Settings
-2. Create a Personal Access Token
 
 **Anthropic:**
 1. Go to [console.anthropic.com](https://console.anthropic.com/)
@@ -47,16 +54,15 @@ the secret never lands in your shell history:
 ```bash
 S=com.aheckler.fastmail2ynab
 security add-generic-password -U -s $S -a FASTMAIL_TOKEN -j "Fastmail API token (mail read/write)" -w
-security add-generic-password -U -s $S -a YNAB_TOKEN -j "YNAB personal access token" -w
 security add-generic-password -U -s $S -a ANTHROPIC_API_KEY -j "Anthropic API key" -w
 ```
 
 Re-run a command with `-U` to rotate a key. Values must be plain ASCII:
 `security -w` prints anything else as hex. A variable already set in your shell
-wins over the Keychain, so `YNAB_TOKEN=... uv run fastmail2ynab.py` works as a
+wins over the Keychain, so `FASTMAIL_TOKEN=... uv run fastmail2ynab.py` works as a
 one-off override (and is the way to run it off macOS).
 
-### 3. Configure your budget and accounts
+### 4. Configure your budget and accounts
 
 ```bash
 cp config.example.json config.json
@@ -86,7 +92,7 @@ cp .env.notes.example .env.notes
 - Exactly one account must have `"default": true`
 - Get `ynab_id` from the YNAB URL: `app.ynab.com/.../accounts/ACCOUNT_ID_HERE`
 
-### 4. Add account descriptions (optional but recommended)
+### 5. Add account descriptions (optional but recommended)
 
 Edit `.env.notes` to describe each account:
 
@@ -103,7 +109,7 @@ Main checking account. Used for mobile check deposits, direct deposits, Zelle tr
 
 These descriptions help Claude route transactions to the correct account.
 
-### 5. Run the script
+### 6. Run the script
 
 ```bash
 uv run fastmail2ynab.py
@@ -216,10 +222,12 @@ The default account cannot be a skip account.
 
 ## Scheduled Transactions for Future Dates
 
-For bills with autopay due dates in the future (like "Due Date: Feb 19, 2026"), the script uses YNAB's scheduled transactions API when Claude is confident about the date:
+For bills with autopay due dates in the future (like "Due Date: Feb 19, 2026"), the script creates a YNAB scheduled transaction when Claude is confident about the date:
 
 - **"certain" confidence**: The email explicitly states the exact date (e.g., "Due Date: Feb 19, 2026"). Creates a one-time scheduled transaction for that future date.
 - **"likely" or unknown confidence**: The date is implied or uncertain. The transaction is created with today's date instead.
+
+Dates are in your computer's time zone. An email with no transaction date uses the day it arrived.
 
 This prevents incorrect future-dated transactions while properly handling autopay bills where the due date is clearly stated.
 
@@ -231,14 +239,13 @@ Log files are named `YYYY-MM-DD_HH-MM-SS.log` and auto-pruned after 90 days.
 
 ## Data storage
 
-All data is stored in `processed_emails.db` (SQLite) with five tables:
+All data is stored in `processed_emails.db` (SQLite) with four tables:
 
 | Table | Purpose |
 |-------|---------|
 | `processed_emails` | Tracks which emails have been handled to avoid reprocessing |
 | `classification_cache` | Caches Claude's analysis to avoid redundant API calls |
-| `ynab_payees` | Caches YNAB payee list for merchant name matching |
-| `ynab_sync_state` | Stores sync metadata for efficient delta updates |
+| `ynab_sync_state` | Records which one-time database updates have run |
 | `runs` | Tracks script executions |
 
 Delete this file to start fresh and reprocess all emails.
@@ -253,9 +260,9 @@ When classifying emails, Claude matches the extracted merchant name to your exis
 
 This ensures transactions use your existing payee names for consistent categorization and reporting.
 
-Claude sees at most 3,000 payees, taken in sorted order. If your budget has more, the payees at the end of the list can't be matched, and receipts from those merchants import under a new payee name. The run log shows a warning when this happens. Raise `MAX_PROMPT_PAYEES` in the script, or delete or combine payees in YNAB that you no longer use.
+Claude sees at most 3,000 payees, taken in sorted order. If your budget has more, the payees at the end of the list can't be matched, and receipts from those merchants import under the merchant name from the email. The run log shows a warning when this happens. Raise `MAX_PROMPT_PAYEES` in the script, or delete or combine payees in YNAB that you no longer use.
 
-YNAB's internal payees (`Transfer : <account>`, `Starting Balance`, and the balance-adjustment payees) are never offered for matching. The YNAB API rejects them as a payee name, so a credit card payment imports as an ordinary transaction (for example, payee `ELAN`). Link it to the matching transfer in YNAB yourself.
+YNAB's internal payees (`Transfer : <account>`, `Starting Balance`, and the balance-adjustment payees) are never offered for matching. A normal transaction can't use them, so a credit card payment imports as an ordinary transaction (for example, payee `ELAN`). Link it to the matching transfer in YNAB yourself.
 
 ## Costs
 
@@ -267,12 +274,12 @@ YNAB's internal payees (`Transfer : <account>`, `Starting Balance`, and the bala
 
 ## Troubleshooting
 
-**"Missing configuration: fastmail_token" (or `anthropic_api_key`, `ynab_token`)**
+**"Missing configuration: fastmail_token" (or `anthropic_api_key`)**
 - The Keychain entry is missing. Check it with `security find-generic-password -s com.aheckler.fastmail2ynab -a FASTMAIL_TOKEN` (prints the entry's details, not the secret)
-- Add it with the `security add-generic-password` command from Setup step 2
+- Add it with the `security add-generic-password` command from Setup step 3
 
 **"Missing configuration: ynab_budget_id"**
-- `config.json` is missing or has no `ynab_budget_id` (see Setup step 3)
+- `config.json` is missing or has no `ynab_budget_id` (see Setup step 4)
 
 **"... is not valid JSON" / "unknown key(s) in config.json" / "has the wrong type"**
 - Fix `config.json`: it must be one JSON object with only `ynab_budget_id` (string), `min_score` (integer), and `accounts` (list)
@@ -282,7 +289,7 @@ YNAB's internal payees (`Transfer : <account>`, `Starting Balance`, and the bala
 - Scores always fall between 1 and 10, so a threshold below 1 would import every email and one above 10 would import nothing. Pick a value from 1 to 10.
 
 **"No accounts configured"**
-- Add an `accounts` list to `config.json` (see Setup step 3)
+- Add an `accounts` list to `config.json` (see Setup step 4)
 
 **"No account marked as default"**
 - One account in the `accounts` list must have `"default": true`
@@ -290,18 +297,31 @@ YNAB's internal payees (`Transfer : <account>`, `Starting Balance`, and the bala
 **"Could not find Inbox"**
 - Verify your Fastmail token has mail read permissions
 
-**YNAB 400 errors**
-- Check that your budget ID and account IDs are correct
-- Verify your YNAB token hasn't expired
-- YNAB rejects a whole batch when one transaction in it is invalid; the script then retries that batch one transaction at a time, so only the invalid one fails. The log names its payee
+**"Can't read payees from YNAB"**
+- The message says what went wrong and how to fix it. For a token problem, run `ynab auth login`
+- For an outage or a timeout, check [status.ynab.com](https://status.ynab.com) and run the script again later
+
+**"YNAB can't take more transactions right now"**
+- YNAB is down, the hourly request limit is used up, the token was rejected, or the backup ynab-cli takes before writing failed. The message says which
+- Emails that weren't imported stay in the inbox, and the next run offers them again. A regular transaction can't be imported twice this way
+- If it says a scheduled transaction may have been created anyway, check YNAB before you import that one again
+
+**"Batch refused; retrying its transactions one at a time"**
+- One transaction in the batch was invalid. The others are still imported, and the log names the one that failed and why
+- If it's about an account, check the `ynab_id` in `config.json`
+
+**Undoing an import**
+- Each run ends with one or more `ynab ops undo ...` commands. Each shows what it will remove and asks before doing it
+- Undo removes the transactions from YNAB, and any payees the import created that nothing else uses. The emails stay archived and marked as processed
+- To import those emails again, move them back to the inbox and use `--force`
 
 **Duplicate transactions**
-- The `import_id` prevents duplicates in YNAB
+- The `import_id` stops the same email from being imported twice
+- YNAB merges an import into a transaction you entered by hand if the account and amount match and the dates are within 10 days. The run says when that happens
 - If you need to reimport a deleted transaction, use `--force`
 
 **Payee names not matching**
-- Payee cache refreshes every 24 hours automatically using delta updates
-- New payees will be matched on future emails automatically
+- The payee list is read from YNAB on every run, so new payees match right away
 
 **Transactions going to wrong account**
 - Improve account descriptions in `.env.notes`

@@ -102,7 +102,7 @@ def test_outage_stops_the_run() -> None:
         fm.setup_logging = lambda run_id: Path(tmp) / "run.log"
         fm.claude_preflight_or_exit = lambda: None
         fm.check_api_health = lambda *a: None
-        fm.refresh_payee_cache_if_needed = lambda *a: []
+        fm.load_payees_or_exit = dict
         fm.fetch_recent_emails = lambda token: emails
         fm.anthropic.Anthropic = FakeClient
         fm.log.setLevel(logging.DEBUG)

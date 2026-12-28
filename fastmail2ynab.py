@@ -20,7 +20,8 @@ This script integrates three systems to automate personal finance tracking:
     1. Fastmail (JMAP API) - Fetches recent emails from your inbox
     2. Claude AI (Anthropic API) - Analyzes emails to identify receipts and
        extract transaction details (merchant, amount, date, direction, account)
-    3. YNAB (API) - Creates unapproved transactions for review
+    3. YNAB (through the `ynab` command from ynab-cli) - Creates unapproved
+       transactions for review
 
 The workflow:
     - Fetch the 100 most recent emails from inbox
@@ -33,6 +34,7 @@ The workflow:
       future-dated bills with high confidence)
     - Skip receipts paid with an untracked card (a config.json account marked
       "skip": true): record them as processed but leave them in the inbox
+    - Print the `ynab ops undo` command that reverses each import
     - Archive the source emails in Fastmail after successful YNAB upload
     - Track processed emails in SQLite to avoid duplicates
     - Write detailed logs to logs/ directory (auto-pruned after 90 days)
@@ -47,9 +49,9 @@ Usage:
 Secrets (macOS login Keychain, service com.aheckler.fastmail2ynab, account = name):
     FASTMAIL_TOKEN         - Fastmail API token with mail read/write access
     ANTHROPIC_API_KEY      - Claude API key
-    YNAB_TOKEN             - YNAB personal access token
 
-    A variable already set in the environment wins over the Keychain.
+    A variable already set in the environment wins over the Keychain. The YNAB
+    token belongs to the ynab command, which stores its own (`ynab auth login`).
 
 Settings (config.json, gitignored; see config.example.json):
     ynab_budget_id         - Target budget UUID
@@ -78,11 +80,12 @@ import re
 import sqlite3
 import subprocess
 import sys
-import time
 import traceback
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import NamedTuple
 
@@ -100,9 +103,10 @@ from claude_preflight import api_error_kind, check
 
 # Secrets live in the macOS login Keychain, one generic password per variable:
 # service KEYCHAIN_SERVICE, with the variable name as the account. Store or rotate one with
-#   security add-generic-password -U -s com.aheckler.fastmail2ynab -a YNAB_TOKEN -j "<what; where to get a new one>" -w
+#   security add-generic-password -U -s com.aheckler.fastmail2ynab -a FASTMAIL_TOKEN -j "<what; where to get a new one>" -w
+# The YNAB token isn't here: the ynab command keeps its own (`ynab auth login`).
 KEYCHAIN_SERVICE = "com.aheckler.fastmail2ynab"
-SECRET_NAMES = ("FASTMAIL_TOKEN", "ANTHROPIC_API_KEY", "YNAB_TOKEN")
+SECRET_NAMES = ("FASTMAIL_TOKEN", "ANTHROPIC_API_KEY")
 
 # Non-secret settings: budget, accounts, score threshold. Gitignored; see config.example.json.
 CONFIG_PATH = Path(__file__).parent / "config.json"
@@ -118,8 +122,8 @@ def load_secrets(names: tuple[str, ...] = SECRET_NAMES) -> None:
     The login keychain is unlocked whenever the Mac is, and `security` reads
     entries it created without a prompt, so this never blocks or asks for
     Touch ID. A variable already set in the environment, even to an empty
-    string, wins, so `YNAB_TOKEN=... uv run fastmail2ynab.py` still works as a
-    one-off override. A missing entry leaves the variable unset, and the
+    string, wins, so `FASTMAIL_TOKEN=... uv run fastmail2ynab.py` still works as
+    a one-off override. A missing entry leaves the variable unset, and the
     "Missing configuration" check at startup reports it. Off macOS (no
     `security`), environment variables are the only source.
 
@@ -370,7 +374,6 @@ CONFIG: dict = {
     # API credentials
     "fastmail_token": os.getenv("FASTMAIL_TOKEN"),  # Fastmail JMAP bearer token
     "anthropic_api_key": os.getenv("ANTHROPIC_API_KEY"),  # Claude API key
-    "ynab_token": os.getenv("YNAB_TOKEN"),  # YNAB personal access token
     # YNAB target location
     "ynab_budget_id": LOCAL_CONFIG.get("ynab_budget_id"),  # Budget to add transactions to
     # Processing settings
@@ -395,10 +398,9 @@ DB_PATH = Path(__file__).parent / "processed_emails.db"
 
 # API endpoint URLs
 FASTMAIL_JMAP_URL = "https://api.fastmail.com/jmap/session"  # JMAP session endpoint
-YNAB_BASE_URL = "https://api.ynab.com/v1"  # YNAB REST API base
 
-# YNAB rejects any payee_name starting with one of these. Transfers can only
-# be created by payee_id, so these payees are never offered to Claude.
+# YNAB keeps payee names starting with one of these for itself, so they are
+# never offered to Claude or used for a new payee.
 YNAB_INTERNAL_PAYEE_PREFIXES = (
     "Transfer : ",
     "Starting Balance",
@@ -608,7 +610,8 @@ class ReviewRow(NamedTuple):
 
     sender_domain is shown so a lookalike sender (an "Apple" receipt from
     apple-secure-verify.xyz) stands out; flagged marks an email Claude saw
-    trying to instruct it, which starts unchecked in the review list.
+    trying to instruct it, which starts unchecked in the review list. new_payee
+    marks a payee YNAB doesn't have yet, which importing would create.
     """
 
     date: str
@@ -619,6 +622,7 @@ class ReviewRow(NamedTuple):
     account: str
     sender_domain: str
     flagged: bool
+    new_payee: bool = False
 
 
 @dataclass
@@ -626,7 +630,7 @@ class PendingTransaction:
     """A transaction ready to be created in YNAB.
 
     Used for batch transaction creation - we collect all pending transactions
-    first, then create them in batches of 5. Also used for scheduled transactions.
+    first, then create them in batches. Also used for scheduled transactions.
 
     Attributes:
         email_id: Fastmail's unique email identifier.
@@ -651,6 +655,11 @@ class PendingTransaction:
     is_scheduled: bool = False
 
 
+def local_today() -> date:
+    """Today's date where this computer is, which is how YNAB dates are meant."""
+    return datetime.now().astimezone().date()
+
+
 def validate_transaction_date(
     date_str: str | None, email_received_at: str
 ) -> tuple[str | None, bool]:
@@ -662,14 +671,15 @@ def validate_transaction_date(
 
     Args:
         date_str: Extracted date string in YYYY-MM-DD format, or None.
-        email_received_at: ISO timestamp when email was received (fallback).
+        email_received_at: ISO timestamp when email was received. Its local
+            date is the fallback.
 
     Returns:
         Tuple of (validated_date, is_future):
         - validated_date: A valid YYYY-MM-DD string, or None if unrecoverable
         - is_future: True if the date is in the future (after today)
     """
-    today = datetime.now(UTC).date()
+    today = local_today()
     five_years_ago = today - timedelta(days=5 * 365)
     ninety_days_future = today + timedelta(days=90)
 
@@ -678,18 +688,16 @@ def validate_transaction_date(
         try:
             parsed = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=UTC).date()
             if five_years_ago <= parsed <= ninety_days_future:
-                is_future = parsed > today
-                return (date_str, is_future)
+                return (parsed.isoformat(), parsed > today)
         except ValueError:
             pass  # Invalid format, fall through
 
     # Fall back to email received date
     try:
         received_dt = datetime.fromisoformat(email_received_at.replace("Z", "+00:00"))
-        fallback = received_dt.strftime("%Y-%m-%d")
-        parsed = datetime.strptime(fallback, "%Y-%m-%d").replace(tzinfo=UTC).date()
-        if five_years_ago <= parsed <= today:
-            return (fallback, False)  # Email date is never future
+        received = received_dt.astimezone().date()
+        if five_years_ago <= received <= today:
+            return (received.isoformat(), False)  # Email date is never future
     except (ValueError, AttributeError):
         pass
 
@@ -723,7 +731,7 @@ def strip_html(html: str) -> str:
 # Database Functions
 # =============================================================================
 #
-# SQLite database with two tables:
+# SQLite database. The two main tables:
 #
 # 1. processed_emails - Tracks which emails have been handled
 #    - Prevents re-processing the same email on subsequent runs
@@ -739,9 +747,8 @@ def strip_html(html: str) -> str:
 def init_db():
     """Initialize SQLite database tables if they don't exist.
 
-    Creates two tables:
-    - processed_emails: Tracks which emails have been handled
-    - classification_cache: Stores Claude's analysis to avoid repeat API calls
+    Creates four tables: processed_emails, classification_cache,
+    ynab_sync_state (migration markers), and runs.
     """
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
@@ -756,7 +763,7 @@ def init_db():
         # processed_at: ISO timestamp when we processed this email
         # is_receipt: 1 if it was a receipt, 0 if not (for stats/debugging)
         # ynab_transaction_id: The YNAB transaction ID if one was created
-        # run_id: Links to the runs table for undo functionality
+        # run_id: Links to the runs table
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS processed_emails (
                 email_id TEXT PRIMARY KEY,
@@ -799,19 +806,7 @@ def init_db():
         # Rows cached before this column existed read as NULL, i.e. not flagged.
         ensure_column("classification_cache", "contains_instructions_to_ai", "INTEGER")
 
-        # Table 3: Cache YNAB payees for name matching
-        # Reduces API calls by caching payee list with delta updates
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS ynab_payees (
-                payee_id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                transfer_account_id TEXT,
-                deleted INTEGER DEFAULT 0
-            )
-        """)
-
-        # Table 4: Track sync state for YNAB data
-        # Stores server_knowledge for delta updates and last_sync timestamp
+        # Table 3: Markers for one-time migrations (see _backfill_*)
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS ynab_sync_state (
                 key TEXT PRIMARY KEY,
@@ -819,7 +814,15 @@ def init_db():
             )
         """)
 
-        # Table 5: Track script runs for undo functionality
+        # The ynab command keeps its own payee cache, so ours is gone. The table and
+        # its sync state go together: older code finding only one would sync wrong.
+        cursor.execute("DROP TABLE IF EXISTS ynab_payees")
+        cursor.execute(
+            "DELETE FROM ynab_sync_state WHERE key IN "
+            "('payees_server_knowledge', 'payees_last_sync', 'ready_to_assign_category_id')"
+        )
+
+        # Table 4: Track script runs
         # run_id: Unique identifier for each script execution
         # started_at: ISO timestamp when the run started
         # completed_at: ISO timestamp when the run completed (null if incomplete)
@@ -1012,20 +1015,6 @@ def cache_classification(email_id: str, result: ClassificationResult):
         conn.commit()
 
 
-def to_milliunits(amount: float, is_inflow: bool) -> int:
-    """Convert amount to YNAB milliunits (positive=inflow, negative=outflow)."""
-    milliunits = round(amount * 1000)
-    return milliunits if is_inflow else -milliunits
-
-
-def extract_ynab_error(response: requests.Response) -> str:
-    """Extract error detail from YNAB API response."""
-    try:
-        return response.json().get("error", {}).get("detail", response.text)
-    except Exception:
-        return response.text
-
-
 def is_processed(email_id: str) -> bool:
     """Check if an email has already been processed.
 
@@ -1053,7 +1042,7 @@ def mark_processed(
         email_id: Fastmail's unique email identifier.
         is_receipt: Whether this email was determined to be a receipt.
         ynab_id: The YNAB transaction ID if a transaction was created.
-        run_id: The run ID for undo functionality.
+        run_id: The run ID that handled it.
     """
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
@@ -1072,14 +1061,9 @@ def mark_processed(
 # Run Tracking
 # =============================================================================
 #
-# Functions for tracking script executions to enable undo functionality.
-# Each run gets a unique ID stored in the `runs` table, and transactions
-# created during that run are linked via run_id in processed_emails.
-#
-# This allows users to roll back the most recent run with --undo, which:
-#   1. Finds the last completed run
-#   2. Deletes all YNAB transactions created in that run
-#   3. Removes the processed_emails records so emails can be reprocessed
+# Each run gets a unique ID stored in the `runs` table, and the emails it
+# handled are linked to it via run_id in processed_emails. To undo an import,
+# use the `ynab ops undo` command the run prints.
 # =============================================================================
 
 
@@ -1570,18 +1554,12 @@ def claude_preflight_or_exit() -> None:
         sys.exit(0)
 
 
-def check_api_health(
-    fastmail_token: str,
-    ynab_token: str,
-    ynab_budget_id: str,
-) -> None:
-    """Verify Fastmail and YNAB are reachable before doing real work.
+def check_api_health(fastmail_token: str) -> None:
+    """Verify Fastmail is reachable before doing real work.
 
-    Claude's status is handled separately by claude_preflight_or_exit().
+    Claude's status is handled separately by claude_preflight_or_exit(), and
+    YNAB's by load_payees_or_exit().
     """
-    log.info("Checking API connectivity...")
-
-    # Fastmail
     try:
         get_jmap_session(fastmail_token)
     except requests.RequestException as e:
@@ -1589,20 +1567,16 @@ def check_api_health(
         log.error("Check https://www.fastmailstatus.com for service status.")
         sys.exit(1)
 
-    # YNAB
-    try:
-        response = requests.get(
-            f"{YNAB_BASE_URL}/budgets/{ynab_budget_id}",
-            headers={"Authorization": f"Bearer {ynab_token}"},
-            timeout=30,
-        )
-        response.raise_for_status()
-    except requests.RequestException as e:
-        log.error("YNAB API is unreachable: %s", e)
-        log.error("Check https://status.ynab.com for service status.")
-        sys.exit(1)
 
-    log.info("All APIs reachable.")
+def load_payees_or_exit() -> dict[str, str]:
+    """Read YNAB's payees, or end the run: without YNAB there's nothing to import into."""
+    try:
+        return load_payees()
+    except YnabCliError as e:
+        log.error("Can't read payees from YNAB: %s", e)
+        if e.exit_code == YNAB_EXIT_TEMPORARY:
+            log.error("Check https://status.ynab.com for service status.")
+        sys.exit(1)
 
 
 # =============================================================================
@@ -2142,11 +2116,11 @@ def _classification_from_message(
 # YNAB Functions
 # =============================================================================
 #
-# YNAB (You Need A Budget) uses a REST API with some conventions:
+# Everything goes through the `ynab` command (ynab-cli), which prints JSON:
 #
-# - Amounts are in "milliunits": $29.99 = 29990 milliunits
-# - Positive amounts = inflow (money in), negative = outflow (money out)
-# - import_id enables deduplication: same ID = same transaction
+# - run_ynab() is the only function that runs it
+# - Every applied write is logged, and `ynab ops undo OP_ID` reverses it
+# - A write takes a backup of the plan first if the newest is 24 hours old
 # - Transactions created with approved=False appear for review
 #
 # The import_id is our key to preventing duplicates. We generate it from
@@ -2157,9 +2131,8 @@ def _classification_from_message(
 def generate_import_id(email_id: str, amount: float, date: str, force: bool = False) -> str:
     """Generate a unique import ID for YNAB deduplication.
 
-    YNAB uses import_id to prevent duplicate transactions. If you try to
-    create a transaction with an import_id that already exists, YNAB
-    returns 409 Conflict.
+    YNAB uses import_id to prevent duplicate transactions: it skips a
+    transaction whose import_id is already used on the account.
 
     The import_id format is: YNAB:{date}:{hash16}
     The 16-char hash provides 64 bits of entropy, reducing collision risk
@@ -2185,523 +2158,115 @@ def generate_import_id(email_id: str, amount: float, date: str, force: bool = Fa
     return import_id[:36]  # YNAB limit
 
 
-def create_ynab_transaction(
-    token: str,
-    budget_id: str,
-    account_id: str,
-    amount: float,
-    date: str,
-    payee_name: str,
-    memo: str | None,
-    import_id: str,
-    is_inflow: bool = False,
-) -> tuple[str | None, bool]:
-    """Create a transaction in YNAB.
+# The ynab command, from ynab-cli 2.1.0 or later. It owns the YNAB
+# token, the request limit, backups, and the undo log, so nothing here talks to YNAB directly.
+YNAB_CLI = ("uv", "run", "--project", str(Path.home() / "Code" / "ynab-cli"), "ynab")
 
-    Creates an unapproved, uncleared transaction that will appear in
-    YNAB for manual review and categorization.
-
-    Args:
-        token: YNAB personal access token.
-        budget_id: Target budget UUID.
-        account_id: Target account UUID (e.g., credit card account).
-        amount: Transaction amount as a positive float.
-        date: Transaction date in YYYY-MM-DD format.
-        payee_name: Merchant or source name.
-        memo: Optional memo/notes for the transaction.
-        import_id: Unique ID for deduplication (see generate_import_id).
-        is_inflow: True for money received, False for money spent.
-
-    Returns:
-        Tuple of (transaction_id, already_existed).
-        If already_existed is True, transaction_id will be None.
-
-    Raises:
-        requests.HTTPError: If the API request fails (except 409 Conflict).
-    """
-    # Convert to YNAB milliunits: $29.99 = 29990
-    # Positive = inflow (deposits, refunds), Negative = outflow (purchases)
-    milliunits = to_milliunits(amount, is_inflow)
-
-    # Build transaction payload
-    transaction = {
-        "account_id": account_id,  # Which account (credit card, checking, etc.)
-        "date": date,  # YYYY-MM-DD format
-        "amount": milliunits,  # Amount in milliunits (signed)
-        "payee_name": payee_name,  # Merchant name (YNAB may match to existing)
-        "memo": memo,  # Our metadata (score, description, etc.)
-        "cleared": "uncleared",  # Not yet matched to bank transaction
-        "approved": False,  # Requires manual review in YNAB
-        "import_id": import_id,  # For deduplication
-        "category_id": None,  # Prevent YNAB auto-categorization
-    }
-
-    response = requests.post(
-        f"{YNAB_BASE_URL}/budgets/{budget_id}/transactions",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-        },
-        json={"transaction": transaction},
-        timeout=30,
-    )
-
-    # 409 Conflict = import_id already exists (duplicate transaction)
-    if response.status_code == 409:
-        return (None, True)
-
-    response.raise_for_status()
-    return (response.json()["data"]["transaction"]["id"], False)
-
-
-def _map_batch_create_results(
-    pending_transactions: list[PendingTransaction],
-    data: dict,
-) -> list[tuple[str, str | None, bool]]:
-    """Pair each submitted PendingTransaction with its created YNAB id.
-
-    YNAB's batch-create response returns ``data.transactions`` sorted by
-    transaction date, NOT in submission order, so results must be matched
-    back by ``import_id`` rather than by list position. Every regular
-    transaction carries a unique non-null import_id (only scheduled
-    transactions get None, and those are never batched).
-
-    Args:
-        pending_transactions: The transactions submitted, in submission order.
-        data: The ``data`` object from YNAB's POST /transactions response.
-
-    Returns:
-        List of (email_id, transaction_id, already_existed), in the same
-        order as ``pending_transactions``. transaction_id is None for
-        duplicates and for any transaction missing from the response.
-    """
-    id_by_import_id = {
-        t["import_id"]: t["id"] for t in data.get("transactions", []) if t.get("import_id")
-    }
-    duplicate_import_ids = set(data.get("duplicate_import_ids", []))
-
-    results: list[tuple[str, str | None, bool]] = []
-    for pt in pending_transactions:
-        if pt.import_id in duplicate_import_ids:
-            results.append((pt.email_id, None, True))
-        else:
-            transaction_id = id_by_import_id.get(pt.import_id)
-            if transaction_id is None:
-                log.error(
-                    "YNAB response has no transaction for import_id %s (email %s)",
-                    pt.import_id,
-                    pt.email_id,
-                )
-            results.append((pt.email_id, transaction_id, False))
-
-    return results
-
-
-def create_ynab_transactions_batch(
-    token: str,
-    budget_id: str,
-    pending_transactions: list[PendingTransaction],
-) -> list[tuple[str, str | None, bool]]:
-    """Create multiple transactions in YNAB in a single API call.
-
-    YNAB supports batch creation of up to 1000 transactions per call.
-    We typically batch in groups of 5 for better error handling.
-
-    Args:
-        token: YNAB personal access token.
-        budget_id: Target budget UUID.
-        pending_transactions: List of PendingTransaction objects to create.
-
-    Returns:
-        List of tuples (email_id, transaction_id, already_existed).
-        For duplicates, transaction_id will be None and already_existed True.
-
-    Raises:
-        requests.HTTPError: If the API request fails.
-    """
-    if not pending_transactions:
-        return []
-
-    # Build the transactions payload
-    transactions = []
-    for pt in pending_transactions:
-        milliunits = to_milliunits(pt.amount, pt.is_inflow)
-
-        transactions.append(
-            {
-                "account_id": pt.account_id,
-                "date": pt.date,
-                "amount": milliunits,
-                "payee_name": pt.payee_name,
-                "memo": pt.memo,
-                "cleared": "uncleared",
-                "approved": False,
-                "import_id": pt.import_id,
-                "category_id": None,  # Prevent YNAB auto-categorization
-            }
-        )
-
-    response = requests.post(
-        f"{YNAB_BASE_URL}/budgets/{budget_id}/transactions",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-        },
-        json={"transactions": transactions},
-        timeout=30,
-    )
-    if not response.ok:
-        log.error("YNAB API error: %s", extract_ynab_error(response))
-    response.raise_for_status()
-
-    return _map_batch_create_results(pending_transactions, response.json()["data"])
-
-
-def patch_ynab_transaction_categories(
-    token: str,
-    budget_id: str,
-    assignments: list[tuple[str, str | None]],
-) -> bool:
-    """Set category_id on YNAB transactions via bulk PATCH.
-
-    YNAB auto-assigns categories based on payee history during creation.
-    This function overrides those assignments: outflows are routed to
-    "uncategorized" (None) for manual review, and inflows are routed to
-    "Inflow: Ready to Assign".
-
-    Args:
-        token: YNAB personal access token.
-        budget_id: Target budget UUID.
-        assignments: List of (transaction_id, category_id_or_null) tuples.
-
-    Returns:
-        True if successful, False if the API call failed.
-    """
-    if not assignments:
-        return True
-
-    transactions = [{"id": tid, "category_id": cid} for tid, cid in assignments]
-
-    response = requests.patch(
-        f"{YNAB_BASE_URL}/budgets/{budget_id}/transactions",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-        },
-        json={"transactions": transactions},
-        timeout=30,
-    )
-
-    if not response.ok:
-        log.error("Failed to patch categories: %s", extract_ynab_error(response))
-        return False
-
-    log.info("Patched categories on %d transaction(s)", len(assignments))
-    return True
-
-
-def create_ynab_scheduled_transaction(
-    token: str,
-    budget_id: str,
-    account_id: str,
-    date: str,
-    amount: float,
-    payee_name: str,
-    memo: str | None,
-    is_inflow: bool = False,
-) -> str:
-    """Create a one-time scheduled transaction in YNAB for a future date.
-
-    YNAB's regular transactions API doesn't accept future dates. For bills
-    with known autopay dates, we use scheduled transactions instead.
-
-    Args:
-        token: YNAB personal access token.
-        budget_id: Target budget UUID.
-        account_id: Target account UUID.
-        date: Transaction date in YYYY-MM-DD format (must be in the future).
-        amount: Transaction amount as a positive float.
-        payee_name: Merchant or source name.
-        memo: Optional memo/notes for the transaction.
-        is_inflow: True for money received, False for money spent.
-
-    Returns:
-        The scheduled transaction ID.
-
-    Raises:
-        requests.HTTPError: If the API request fails.
-    """
-    # Convert to YNAB milliunits: $29.99 = 29990
-    milliunits = to_milliunits(amount, is_inflow)
-
-    # Build scheduled transaction payload
-    # frequency: "never" creates a one-time scheduled transaction
-    scheduled_transaction = {
-        "account_id": account_id,
-        "date": date,
-        "frequency": "never",
-        "amount": milliunits,
-        "payee_name": payee_name,
-        "memo": memo,
-        "category_id": None,  # Prevent YNAB auto-categorization
-    }
-
-    response = requests.post(
-        f"{YNAB_BASE_URL}/budgets/{budget_id}/scheduled_transactions",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-        },
-        json={"scheduled_transaction": scheduled_transaction},
-        timeout=30,
-    )
-
-    if not response.ok:
-        log.error("YNAB API error: %s", extract_ynab_error(response))
-    response.raise_for_status()
-
-    return response.json()["data"]["scheduled_transaction"]["id"]
-
-
-def set_ynab_scheduled_transaction_category(
-    token: str,
-    budget_id: str,
-    scheduled_transaction_id: str,
-    category_id: str | None,
-) -> bool:
-    """Set category_id on a YNAB scheduled transaction.
-
-    Args:
-        token: YNAB personal access token.
-        budget_id: Target budget UUID.
-        scheduled_transaction_id: YNAB scheduled transaction ID.
-        category_id: Target category UUID, or None to leave uncategorized.
-
-    Returns:
-        True if successful, False if the API call failed.
-    """
-    response = requests.put(
-        f"{YNAB_BASE_URL}/budgets/{budget_id}/scheduled_transactions/{scheduled_transaction_id}",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-        },
-        json={"scheduled_transaction": {"category_id": category_id}},
-        timeout=30,
-    )
-
-    if not response.ok:
-        log.error(
-            "Failed to set category for scheduled transaction %s: %s",
-            scheduled_transaction_id,
-            extract_ynab_error(response),
-        )
-        return False
-
-    log.info(
-        "Set category on scheduled transaction %s to %s",
-        scheduled_transaction_id,
-        category_id or "null",
-    )
-    return True
-
-
-def fetch_ynab_transactions_since(
-    token: str,
-    budget_id: str,
-    since_date: str,
-) -> list[dict]:
-    """Fetch all YNAB transactions with date >= since_date.
-
-    Used during the category-verify phase to read back what YNAB actually
-    persisted after our PATCH. Returns the raw transaction dicts from the
-    API; the caller filters to the ids it cares about.
-
-    Args:
-        token: YNAB personal access token.
-        budget_id: Target budget UUID.
-        since_date: YYYY-MM-DD lower bound for transaction date.
-
-    Returns:
-        List of transaction dicts. Empty list on API error (logged).
-    """
-    response = requests.get(
-        f"{YNAB_BASE_URL}/budgets/{budget_id}/transactions",
-        headers={"Authorization": f"Bearer {token}"},
-        params={"since_date": since_date},
-        timeout=30,
-    )
-    if not response.ok:
-        log.error("Failed to fetch transactions: %s", extract_ynab_error(response))
-        return []
-    return response.json()["data"]["transactions"]
-
-
-def fetch_ynab_scheduled_transactions(token: str, budget_id: str) -> list[dict]:
-    """Fetch all YNAB scheduled transactions.
-
-    Used during the category-verify phase. Returns all scheduled
-    transactions in the budget; caller filters to the ids it cares about.
-
-    Args:
-        token: YNAB personal access token.
-        budget_id: Target budget UUID.
-
-    Returns:
-        List of scheduled transaction dicts. Empty list on API error (logged).
-    """
-    response = requests.get(
-        f"{YNAB_BASE_URL}/budgets/{budget_id}/scheduled_transactions",
-        headers={"Authorization": f"Bearer {token}"},
-        timeout=30,
-    )
-    if not response.ok:
-        log.error("Failed to fetch scheduled transactions: %s", extract_ynab_error(response))
-        return []
-    return response.json()["data"]["scheduled_transactions"]
-
+# `ynab tx create --file` takes at most this many rows.
+YNAB_BATCH_SIZE = 50
 
 READY_TO_ASSIGN_NAME = "Inflow: Ready to Assign"
 
+TRANSACTION_MEMO = "Imported by fastmail2ynab"
 
-def get_ready_to_assign_category_id(token: str, budget_id: str) -> str:
-    """Return the "Inflow: Ready to Assign" category_id for this budget.
+# Exit codes the ynab command documents (`ynab help exit-codes`).
+YNAB_EXIT_USAGE = 2
+YNAB_EXIT_TEMPORARY = 5
+YNAB_EXIT_CONFLICT = 6
 
-    Caches the result in ynab_sync_state since category_ids are stable
-    per budget. Fetches from YNAB on first use or if the cache is empty.
+
+class YnabCliError(Exception):
+    """The ynab command failed.
+
+    Attributes:
+        exit_code: Its exit code, or None if it never ran or its error couldn't be read.
+        status: YNAB's HTTP status, when YNAB's answer was the problem.
+        op_id: The logged write that failed. None means no write was sent.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        exit_code: int | None = None,
+        status: int | None = None,
+        op_id: str | None = None,
+    ):
+        super().__init__(message)
+        self.exit_code = exit_code
+        self.status = status
+        self.op_id = op_id
+
+    @property
+    def is_bad_row(self) -> bool:
+        """True if something in the rows was refused and nothing was created.
+
+        Either the command refused a row before sending anything, or YNAB
+        turned the request down. Anything else (an outage, the rate limit, the
+        token, a failed backup) isn't a row's fault, so retrying rows is no use.
+        """
+        refused_here = self.exit_code == YNAB_EXIT_USAGE and self.op_id is None
+        return refused_here or self.status in (400, 404)
+
+
+def _ynab_env() -> dict[str, str]:
+    """This process's environment, minus our own secrets and uv's script venv."""
+    hidden = {*SECRET_NAMES, "VIRTUAL_ENV"}
+    return {name: value for name, value in os.environ.items() if name not in hidden}
+
+
+def run_ynab(args: list[str], rows: list[dict] | None = None):
+    """Run one ynab command on our plan and return the JSON it prints.
+
+    There is deliberately no timeout: the command times out each request
+    itself, and killing it partway through a write would be worse than waiting.
 
     Args:
-        token: YNAB personal access token.
-        budget_id: Target budget UUID.
-
-    Returns:
-        The category_id of "Inflow: Ready to Assign".
+        args: The command and its flags, such as ["payees", "list"].
+        rows: Sent as JSON on stdin, for `--file -`.
 
     Raises:
-        RuntimeError: If the category cannot be found in the budget.
+        YnabCliError: If the command can't run or exits with an error.
     """
-    with sqlite3.connect(DB_PATH) as conn:
-        cursor = conn.cursor()
-        cursor.execute(
-            "SELECT value FROM ynab_sync_state WHERE key = 'ready_to_assign_category_id'"
+    command = [*YNAB_CLI, *args, "--plan", CONFIG["ynab_budget_id"], "--json", "--no-input"]
+    log.debug("Running: ynab %s", " ".join(args))
+    try:
+        # A fixed command; the arguments go in as a list, never through a shell.
+        done = subprocess.run(  # noqa: S603
+            command,
+            input="" if rows is None else json.dumps(rows),
+            capture_output=True,
+            text=True,
+            check=False,
+            env=_ynab_env(),
         )
-        row = cursor.fetchone()
-        if row and row[0]:
-            return row[0]
+    except OSError as e:
+        raise YnabCliError(f"can't run the ynab command: {e}") from e
 
-    log.debug("Fetching YNAB categories to locate %r...", READY_TO_ASSIGN_NAME)
-    response = requests.get(
-        f"{YNAB_BASE_URL}/budgets/{budget_id}/categories",
-        headers={"Authorization": f"Bearer {token}"},
-        timeout=30,
+    for line in done.stderr.splitlines():
+        log.debug("  %s", line)
+
+    if done.returncode == 0:
+        try:
+            return json.loads(done.stdout)
+        except json.JSONDecodeError as e:
+            raise YnabCliError(f"the ynab command printed something that isn't JSON: {e}") from e
+
+    # The error is one JSON object on the last line of stderr. No such line means
+    # the ynab command itself never got going (uv failed, or it isn't installed).
+    lines = done.stderr.strip().splitlines()
+    try:
+        error = json.loads(lines[-1])["error"]
+    except (IndexError, KeyError, TypeError, json.JSONDecodeError):
+        detail = lines[-1] if lines else f"exit code {done.returncode}, no message"
+        raise YnabCliError(f"the ynab command failed: {detail}") from None
+    hint = f" ({error['hint']})" if error.get("hint") else ""
+    raise YnabCliError(
+        f"{error['message']}{hint}",
+        exit_code=error["exit_code"],
+        status=error.get("status"),
+        op_id=error.get("op_id"),
     )
-    if not response.ok:
-        log.error("Failed to fetch categories: %s", extract_ynab_error(response))
-    response.raise_for_status()
-
-    category_id = None
-    for group in response.json()["data"]["category_groups"]:
-        for category in group.get("categories", []):
-            if category.get("name") == READY_TO_ASSIGN_NAME:
-                category_id = category["id"]
-                break
-        if category_id:
-            break
-
-    if not category_id:
-        raise RuntimeError(
-            f"Could not find {READY_TO_ASSIGN_NAME!r} category in YNAB budget {budget_id}"
-        )
-
-    with sqlite3.connect(DB_PATH) as conn:
-        cursor = conn.cursor()
-        cursor.execute(
-            "INSERT OR REPLACE INTO ynab_sync_state (key, value) VALUES (?, ?)",
-            ("ready_to_assign_category_id", category_id),
-        )
-        conn.commit()
-
-    log.debug("Cached Ready-to-Assign category_id: %s", category_id)
-    return category_id
-
-
-def fetch_ynab_payees(token: str, budget_id: str) -> tuple[list[dict], int]:
-    """Fetch all payees from YNAB, using delta updates if possible.
-
-    Uses the server_knowledge parameter for efficient delta syncing.
-    On first call, fetches all payees. On subsequent calls, only fetches
-    payees that have changed since the last sync.
-
-    Args:
-        token: YNAB personal access token.
-        budget_id: Target budget UUID.
-
-    Returns:
-        Tuple of (list of payee dicts, new server_knowledge value).
-
-    Raises:
-        requests.HTTPError: If the API request fails.
-    """
-    # Check for existing server_knowledge for delta updates
-    with sqlite3.connect(DB_PATH) as conn:
-        cursor = conn.cursor()
-        cursor.execute("SELECT value FROM ynab_sync_state WHERE key = 'payees_server_knowledge'")
-        row = cursor.fetchone()
-        server_knowledge = int(row[0]) if row else None
-
-    # Build URL with optional server_knowledge parameter
-    url = f"{YNAB_BASE_URL}/budgets/{budget_id}/payees"
-    if server_knowledge:
-        url += f"?last_knowledge_of_server={server_knowledge}"
-
-    response = requests.get(
-        url,
-        headers={"Authorization": f"Bearer {token}"},
-        timeout=30,
-    )
-    response.raise_for_status()
-
-    data = response.json()["data"]
-    return (data["payees"], data["server_knowledge"])
-
-
-def cache_ynab_payees(payees: list[dict], server_knowledge: int):
-    """Store payees in the local SQLite cache and update sync state.
-
-    Uses INSERT OR REPLACE to handle both new payees and updates.
-    Also updates the server_knowledge and last_sync timestamp.
-
-    Args:
-        payees: List of payee dicts from the YNAB API.
-        server_knowledge: The server_knowledge value from the API response.
-    """
-    with sqlite3.connect(DB_PATH) as conn:
-        cursor = conn.cursor()
-
-        # Upsert each payee
-        for payee in payees:
-            cursor.execute(
-                """INSERT OR REPLACE INTO ynab_payees
-                   (payee_id, name, transfer_account_id, deleted)
-                   VALUES (?, ?, ?, ?)""",
-                (
-                    payee["id"],
-                    payee["name"],
-                    payee.get("transfer_account_id"),
-                    int(payee.get("deleted", False)),
-                ),
-            )
-
-        # Update sync state
-        cursor.execute(
-            "INSERT OR REPLACE INTO ynab_sync_state (key, value) VALUES (?, ?)",
-            ("payees_server_knowledge", str(server_knowledge)),
-        )
-        cursor.execute(
-            "INSERT OR REPLACE INTO ynab_sync_state (key, value) VALUES (?, ?)",
-            ("payees_last_sync", datetime.now(UTC).isoformat()),
-        )
-        conn.commit()
 
 
 def is_internal_payee(name: str) -> bool:
@@ -2709,69 +2274,228 @@ def is_internal_payee(name: str) -> bool:
     return name.strip().startswith(YNAB_INTERNAL_PAYEE_PREFIXES)
 
 
-def get_cached_payees() -> list[str]:
-    """Get list of cached payee names (non-deleted, non-internal only).
+def load_payees() -> dict[str, str]:
+    """Read YNAB's current payees, as {name: payee ID}.
 
-    Transfer payees and YNAB's balance payees are excluded: YNAB rejects
-    them as a payee_name, so Claude must never match to them.
+    Transfer payees and YNAB's balance payees are left out: a normal
+    transaction can't use them, so Claude must never match to them. The ynab
+    command keeps its own copy and asks YNAB only for changes, so this is fast
+    enough to run every time. It's also the check that YNAB is up.
 
-    Returns:
-        List of payee name strings from the local cache.
+    Raises:
+        YnabCliError: If YNAB can't be read.
     """
-    with sqlite3.connect(DB_PATH) as conn:
-        cursor = conn.cursor()
-        cursor.execute(
-            "SELECT name FROM ynab_payees WHERE deleted = 0 AND transfer_account_id IS NULL"
-        )
-        names = [row[0].strip() for row in cursor.fetchall()]
-    return [name for name in names if not is_internal_payee(name)]
+    payees: dict[str, str] = {}
+    for payee in run_ynab(["payees", "list"]):
+        name = (payee.get("name") or "").strip()
+        if name and not payee.get("transfer_account_id") and not is_internal_payee(name):
+            payees.setdefault(name, payee["id"])
+    return payees
 
 
-def is_payee_cache_stale() -> bool:
-    """Check if the payee cache is older than 24 hours.
+class YnabOutcome(NamedTuple):
+    """What became of one transaction.
 
-    Returns:
-        True if cache is stale (>24 hours old) or doesn't exist.
+    status is "created", "matched" (YNAB merged it into a transaction already
+    entered by hand, whose ID this is), "duplicate" (its import_id is already
+    used), "failed" (refused, or never confirmed), or "unsent".
     """
-    with sqlite3.connect(DB_PATH) as conn:
-        cursor = conn.cursor()
-        cursor.execute("SELECT value FROM ynab_sync_state WHERE key = 'payees_last_sync'")
-        row = cursor.fetchone()
 
-    if not row:
-        return True  # No sync state means cache is empty/stale
+    txn: PendingTransaction
+    status: str
+    ynab_id: str | None = None
 
+
+@dataclass
+class YnabWrite:
+    """The outcome of one create call: one entry per transaction, in order.
+
+    op_ids are the logged writes that created something, oldest first. Undo them
+    newest first, so a payee goes after the transactions that use it.
+    stopped means YNAB can't take more right now, so the caller should send
+    nothing else this run.
+    """
+
+    outcomes: list[YnabOutcome]
+    op_ids: list[str]
+    stopped: bool = False
+
+
+def _amount_text(amount: float) -> str:
+    """An amount as the ynab command takes it: an exact string with two decimals."""
+    return str(Decimal(str(amount)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def _ynab_rows(txns: list[PendingTransaction], payees: dict[str, str]) -> list[dict]:
+    """The fields of each transaction, keyed as `ynab tx create --file` names them.
+
+    An existing payee goes by ID. A new one is spelled the same way on every
+    row that uses it, because YNAB's payee names are unique ignoring case.
+    """
+    lookup = _payee_lookup(payees)
+    new_names: dict[str, str] = {}
+    rows = []
+    for txn in txns:
+        row: dict[str, object] = {
+            "account": txn.account_id,
+            "date": txn.date,
+            "inflow" if txn.is_inflow else "outflow": _amount_text(txn.amount),
+            "memo": txn.memo,
+        }
+        known = lookup.get(txn.payee_name) or lookup.get(txn.payee_name.casefold())
+        if known:
+            row["payee"] = payees[known]
+        else:
+            row["new_payee"] = new_names.setdefault(txn.payee_name.casefold(), txn.payee_name)
+        # Never leave both out: YNAB would pick a category itself.
+        if txn.is_inflow:
+            row["category"] = READY_TO_ASSIGN_NAME
+        else:
+            row["uncategorized"] = True
+        rows.append(row)
+    return rows
+
+
+def _write_ynab(args: list[str], rows: list[dict] | None = None) -> tuple[dict, str]:
+    """Apply one create and return (its result, its op ID).
+
+    A create can fail after YNAB saved some or all of it: a row's import_id was
+    already used, or a category wouldn't clear. The op log then still says what
+    was made, so this returns that and logs the problem.
+
+    Raises:
+        YnabCliError: If the write failed and YNAB confirmed nothing.
+    """
     try:
-        last_sync = datetime.fromisoformat(row[0])
-        age = datetime.now(UTC) - last_sync
-        return age > timedelta(hours=24)
-    except ValueError:
-        return True  # Invalid timestamp, treat as stale
+        # The person at the review list has already approved these, hence --yes.
+        done = run_ynab([*args, "--yes"], rows)
+    except YnabCliError as e:
+        try:
+            result = run_ynab(["ops", "show", e.op_id])["result"] if e.op_id else None
+        except YnabCliError as log_error:
+            log.warning("  Can't read YNAB write %s: %s", e.op_id, log_error)
+            result = None
+        if not result:
+            raise
+        # Rows already in YNAB are routine, and the run lists each one itself.
+        log.log(logging.DEBUG if e.exit_code == YNAB_EXIT_CONFLICT else logging.WARNING, "  %s", e)
+        return result, str(e.op_id)
+    return done["result"], done["op_id"]
 
 
-def refresh_payee_cache_if_needed(token: str, budget_id: str) -> list[str]:
-    """Refresh the payee cache if stale, return list of payee names.
+def _learn_payee(payees: dict[str, str], made: dict) -> None:
+    """Remember the payee on a transaction just made, which may be new."""
+    if made.get("payee_name") and made.get("payee_id"):
+        payees.setdefault(made["payee_name"], made["payee_id"])
 
-    The cache is refreshed if:
-    - Cache is empty (first run)
-    - Cache is older than 24 hours
 
-    Uses delta updates when possible to minimize API data transfer.
+def _send_batch(txns: list[PendingTransaction], payees: dict[str, str]) -> YnabWrite:
+    """Create regular transactions with one command. Raises YnabCliError if none were made."""
+    rows = [
+        {**row, "cleared": "uncleared", "approved": False, "import_id": txn.import_id}
+        for txn, row in zip(txns, _ynab_rows(txns, payees), strict=True)
+    ]
+    result, op_id = _write_ynab(["tx", "create", "--file", "-"], rows)
+
+    # Results are matched by import_id, or by "row N" for a merged one, never by position.
+    created = {t["import_id"]: t for t in result["transactions"] if t.get("import_id")}
+    matched = {m["row"]: m["matched_transaction_id"] for m in result.get("matched", [])}
+    duplicates = {d["import_id"] for d in result.get("duplicates", [])}
+    outcomes = []
+    for number, txn in enumerate(txns, 1):
+        if made := created.get(txn.import_id):
+            _learn_payee(payees, made)
+            outcomes.append(YnabOutcome(txn, "created", made["id"]))
+        elif found := matched.get(f"row {number}"):
+            outcomes.append(YnabOutcome(txn, "matched", found))
+        elif txn.import_id in duplicates:
+            outcomes.append(YnabOutcome(txn, "duplicate"))
+        else:
+            log.error("YNAB didn't confirm the transaction for '%s'", txn.payee_name)
+            outcomes.append(YnabOutcome(txn, "failed"))
+    return YnabWrite(outcomes, [op_id] if created else [])
+
+
+def _stopped(txns: list[PendingTransaction], error: YnabCliError) -> YnabWrite:
+    """Report a failure that isn't any row's fault, leaving txns for the next run."""
+    log.error("YNAB can't take more transactions right now: %s", error)
+    return YnabWrite([YnabOutcome(txn, "unsent") for txn in txns], [], stopped=True)
+
+
+def create_transactions(txns: list[PendingTransaction], payees: dict[str, str]) -> YnabWrite:
+    """Create up to YNAB_BATCH_SIZE regular transactions, isolating any invalid one.
+
+    One invalid row fails the whole batch. When that happens, this retries each
+    transaction on its own, so the valid ones still land. A batch that timed out
+    is safe to send again on the next run: each import_id works only once.
 
     Args:
-        token: YNAB personal access token.
-        budget_id: Target budget UUID.
-
-    Returns:
-        List of payee name strings.
+        txns: Regular (not scheduled) transactions.
+        payees: From load_payees(). Payees made here are added to it.
     """
-    if is_payee_cache_stale():
-        log.debug("Refreshing stale YNAB payee cache...")
-        payees, server_knowledge = fetch_ynab_payees(token, budget_id)
-        cache_ynab_payees(payees, server_knowledge)
-        log.debug("Cached %d payees from YNAB", len(payees))
+    try:
+        return _send_batch(txns, payees)
+    except YnabCliError as e:
+        if not e.is_bad_row:
+            return _stopped(txns, e)
+        if len(txns) == 1:
+            log.error("YNAB refused the transaction for '%s': %s", txns[0].payee_name, e)
+            return YnabWrite([YnabOutcome(txns[0], "failed")], [])
+        log.warning("Batch refused; retrying its %d transactions one at a time", len(txns))
+        log.warning("  %s", e)
+        refused_op = e.op_id
 
-    return get_cached_payees()
+    total = YnabWrite([], [])
+    try:
+        # The refused batch may have made its new payees before YNAB turned it down.
+        # Then the retries reuse them, and only the refused write can undo them.
+        if refused_op and run_ynab(["ops", "show", refused_op]).get("undo"):
+            total.op_ids.append(refused_op)
+        payees.update(load_payees())
+    except YnabCliError as e:
+        return _stopped(txns, e)
+    for index, txn in enumerate(txns):
+        one = create_transactions([txn], payees)
+        total.outcomes += one.outcomes
+        total.op_ids += one.op_ids
+        if one.stopped:
+            total.outcomes += [YnabOutcome(t, "unsent") for t in txns[index + 1 :]]
+            total.stopped = True
+            break
+    return total
+
+
+def create_scheduled(txn: PendingTransaction, payees: dict[str, str]) -> YnabWrite:
+    """Create a one-time scheduled transaction for a future date.
+
+    Args:
+        txn: A transaction dated after today.
+        payees: From load_payees(). A payee made here is added to it.
+    """
+    [row] = _ynab_rows([txn], payees)
+    # --flag=value, so a value that starts with a hyphen isn't read as a flag.
+    flags = [
+        f"--{key.replace('_', '-')}" + ("" if value is True else f"={value}")
+        for key, value in row.items()
+    ]
+    try:
+        result, op_id = _write_ynab(["scheduled", "create", "--frequency=never", *flags])
+    except YnabCliError as e:
+        if e.is_bad_row:
+            log.error("YNAB refused the scheduled transaction for '%s': %s", txn.payee_name, e)
+            return YnabWrite([YnabOutcome(txn, "failed")], [])
+        if e.op_id:
+            # Scheduled transactions have no import_id to stop a second copy.
+            log.warning(
+                "The scheduled transaction for '%s' on %s may have been created anyway. "
+                "Check YNAB before importing it again.",
+                txn.payee_name,
+                txn.date,
+            )
+        return _stopped([txn], e)
+    made = result["scheduled_transaction"]
+    _learn_payee(payees, made)
+    return YnabWrite([YnabOutcome(txn, "created", made["id"])], [op_id])
 
 
 # =============================================================================
@@ -2802,11 +2526,11 @@ def _validated_payee(name: str | None, payee_lookup: dict[str, str]) -> str | No
         return None
     canonical = payee_lookup.get(name) or payee_lookup.get(name.casefold())
     if canonical is None:
-        log.debug("  matched_payee '%s' is not a known YNAB payee; ignoring it", name)
+        log.debug("  '%s' is not a known YNAB payee", name)
     return canonical
 
 
-def _payee_lookup(payee_names: list[str]) -> dict[str, str]:
+def _payee_lookup(payee_names: Iterable[str]) -> dict[str, str]:
     """Map payee names, exact and casefolded, to their YNAB spelling.
 
     Every exact name maps to itself, so _validated_payee's exact lookup always
@@ -2821,6 +2545,31 @@ def _payee_lookup(payee_names: list[str]) -> dict[str, str]:
     return lookup
 
 
+# Longest name to give a payee the import creates. Existing payees go by ID, so
+# their names are never cut.
+MAX_NEW_PAYEE_LENGTH = 50
+
+
+def choose_payee(result: ClassificationResult, payee_lookup: dict[str, str]) -> tuple[str, bool]:
+    """Pick the payee for a transaction: (name, whether importing would create it).
+
+    Claude's match is used if it names a real YNAB payee, then the merchant
+    name if YNAB has it in any capitalization. Failing both, the merchant
+    becomes a new payee, or "Unknown" if there is no usable merchant name.
+    """
+    merchant = " ".join((result.merchant or "").split())
+    short = merchant[:MAX_NEW_PAYEE_LENGTH].strip()
+    for name in (result.matched_payee, merchant, short):
+        if known := _validated_payee(name, payee_lookup):
+            return known, False
+    if short and not is_internal_payee(short):
+        return short, True
+    if short:
+        log.warning("  Payee '%s' is reserved by YNAB; using 'Unknown' instead", short)
+    known = _validated_payee("Unknown", payee_lookup)
+    return known or "Unknown", known is None
+
+
 INJECTION_LABEL_PREFIX = "[!] possible injection | "
 
 
@@ -2828,9 +2577,10 @@ def _review_label(row: ReviewRow) -> str:
     """Build one checkbox label for the review list."""
     sign = "+" if row.is_inflow else "-"
     prefix = INJECTION_LABEL_PREFIX if row.flagged else ""
+    suffix = " (new payee)" if row.new_payee else ""
     return (
         f"{prefix}{row.date} | {row.payee[:30]:<30} | {sign}${row.amount:.2f} | "
-        f"{row.account} | from {row.sender_domain[:30]} (score: {row.score})"
+        f"{row.account} | from {row.sender_domain[:30]} (score: {row.score}){suffix}"
     )
 
 
@@ -2904,222 +2654,6 @@ def select_transactions_interactive(
     return [txn for txn in pending if txn.email_id in selected_ids]
 
 
-def _create_regular_batch(
-    batch: list[PendingTransaction],
-) -> tuple[list[tuple[tuple[str, str | None, bool], PendingTransaction]], int]:
-    """Create a batch of regular transactions, isolating any invalid one.
-
-    YNAB rejects a whole batch with a 400 when any one transaction in it is
-    invalid. On a 400 this retries each transaction on its own, so the valid
-    ones still land and only the bad one fails.
-
-    Args:
-        batch: Pending regular transactions to create.
-
-    Returns:
-        Tuple of (created, failed): created pairs each create result
-        (email_id, transaction_id, already_existed) with its transaction;
-        failed counts transactions that could not be created.
-
-    Raises:
-        requests.HTTPError: For a non-400 failure of the batch request.
-    """
-    try:
-        results = create_ynab_transactions_batch(
-            token=CONFIG["ynab_token"],
-            budget_id=CONFIG["ynab_budget_id"],
-            pending_transactions=batch,
-        )
-        # strict=True: _map_batch_create_results returns exactly one
-        # result per submitted transaction, in submission order.
-        return list(zip(results, batch, strict=True)), 0
-    except requests.HTTPError as e:
-        if e.response is None or e.response.status_code != 400 or len(batch) == 1:
-            raise
-        log.warning("Batch rejected; retrying its %d transaction(s) one at a time", len(batch))
-
-    created: list[tuple[tuple[str, str | None, bool], PendingTransaction]] = []
-    failed = 0
-    for index, pt in enumerate(batch):
-        try:
-            [result] = create_ynab_transactions_batch(
-                token=CONFIG["ynab_token"],
-                budget_id=CONFIG["ynab_budget_id"],
-                pending_transactions=[pt],
-            )
-            created.append((result, pt))
-        except Exception as e:
-            log.debug("Traceback:\n%s", traceback.format_exc())
-            is_invalid = (
-                isinstance(e, requests.HTTPError)
-                and e.response is not None
-                and e.response.status_code == 400
-            )
-            if is_invalid:
-                log.error("Error creating transaction for '%s': %s", pt.payee_name, e)
-                failed += 1
-                continue
-            # Anything but a 400 (rate limit, outage, network) is not this
-            # transaction's fault, so stop retrying instead of hammering YNAB.
-            remaining = len(batch) - index
-            log.error("YNAB error while retrying; skipping %d transaction(s): %s", remaining, e)
-            failed += remaining
-            break
-    return created, failed
-
-
-SETTLE_DELAY_SECONDS = 10
-
-
-def _settle_and_enforce_categories(
-    regular_targets: dict[str, str | None],
-    scheduled_targets: dict[str, str | None],
-    earliest_date: str | None,
-) -> None:
-    """Override YNAB's auto-assigned categories with our expected values.
-
-    YNAB's server-side auto-categorization fires asynchronously after
-    transaction creation, and can race with our PATCH — sometimes landing
-    AFTER it and overwriting our values. This function serializes two
-    settle-then-patch phases and then verifies via GET, re-patching any
-    stragglers once.
-
-    Args:
-        regular_targets: {ynab_transaction_id: expected_category_id_or_null}
-        scheduled_targets: {ynab_scheduled_id: expected_category_id_or_null}
-        earliest_date: YYYY-MM-DD earliest transaction date (for GET filter).
-            None is only valid if regular_targets is empty.
-    """
-    token = CONFIG["ynab_token"]
-    budget_id = CONFIG["ynab_budget_id"]
-
-    # Phase 2: let YNAB's initial auto-categorization land before we override
-    log.info("Waiting %ds for YNAB to settle...", SETTLE_DELAY_SECONDS)
-    time.sleep(SETTLE_DELAY_SECONDS)
-
-    # Phase 3: bulk-patch every transaction to its expected category
-    total = len(regular_targets) + len(scheduled_targets)
-    log.info("Patching categories on %d transaction(s)...", total)
-    _apply_category_targets(token, budget_id, regular_targets, scheduled_targets)
-
-    # Phase 4: give YNAB another window in case any async auto-cat fires late
-    log.info("Waiting %ds before verifying categories...", SETTLE_DELAY_SECONDS)
-    time.sleep(SETTLE_DELAY_SECONDS)
-
-    # Phase 5: verify via GET, find any that don't match their expected value
-    log.info("Verifying categories on %d transaction(s)...", total)
-    regular_stragglers = _find_regular_stragglers(token, budget_id, regular_targets, earliest_date)
-    scheduled_stragglers = _find_scheduled_stragglers(token, budget_id, scheduled_targets)
-
-    # Phase 6: re-patch any stragglers once; if they still don't stick, warn
-    total_stragglers = len(regular_stragglers) + len(scheduled_stragglers)
-    if total_stragglers == 0:
-        log.info("All categories verified.")
-        return
-
-    log.info("Re-patching %d straggler(s)...", total_stragglers)
-    _apply_category_targets(token, budget_id, regular_stragglers, scheduled_stragglers)
-    print(
-        "\n\033[1;33m"
-        f"⚠  NOTE: {total_stragglers} transaction(s) needed a category retry "
-        "after YNAB's async auto-categorization.\033[0m\n"
-        "\033[33m"
-        "This is normal occasionally; if it keeps happening, inspect the log."
-        "\033[0m\n"
-    )
-
-
-def _apply_category_targets(
-    token: str,
-    budget_id: str,
-    regular_targets: dict[str, str | None],
-    scheduled_targets: dict[str, str | None],
-) -> None:
-    """PATCH regulars in one call, PUT each scheduled (no batch API)."""
-    if regular_targets:
-        success = patch_ynab_transaction_categories(
-            token=token,
-            budget_id=budget_id,
-            assignments=list(regular_targets.items()),
-        )
-        if not success:
-            affected_ids = list(regular_targets.keys())
-            print(
-                "\n\033[1;33m"
-                "⚠  WARNING: Failed to patch categories on "
-                f"{len(regular_targets)} transaction(s)!\033[0m\n"
-                "\033[33m"
-                "These transactions were created in YNAB but have "
-                "incorrect auto-assigned categories.\n"
-                "Please manually fix their categories in YNAB "
-                "to avoid polluting your budget data.\n"
-                f"Transaction IDs: {', '.join(affected_ids)}"
-                "\033[0m\n"
-            )
-    for scheduled_id, category_id in scheduled_targets.items():
-        success = set_ynab_scheduled_transaction_category(
-            token=token,
-            budget_id=budget_id,
-            scheduled_transaction_id=scheduled_id,
-            category_id=category_id,
-        )
-        if not success:
-            print(
-                "\n\033[1;33m"
-                "⚠  WARNING: Failed to set category on scheduled "
-                f"transaction {scheduled_id}!\033[0m\n"
-                "\033[33m"
-                "Please manually fix its category in YNAB."
-                "\033[0m\n"
-            )
-
-
-def _find_regular_stragglers(
-    token: str,
-    budget_id: str,
-    regular_targets: dict[str, str | None],
-    earliest_date: str | None,
-) -> dict[str, str | None]:
-    """Return targets whose current YNAB category_id does not match expected."""
-    if not regular_targets or not earliest_date:
-        return {}
-
-    current = fetch_ynab_transactions_since(token, budget_id, earliest_date)
-    observed = {t["id"]: t.get("category_id") for t in current if t["id"] in regular_targets}
-    stragglers: dict[str, str | None] = {}
-    for ynab_id, expected in regular_targets.items():
-        actual = observed.get(ynab_id)
-        if actual != expected:
-            log.debug("Straggler %s: expected category_id=%s, got %s", ynab_id, expected, actual)
-            stragglers[ynab_id] = expected
-    return stragglers
-
-
-def _find_scheduled_stragglers(
-    token: str,
-    budget_id: str,
-    scheduled_targets: dict[str, str | None],
-) -> dict[str, str | None]:
-    """Return scheduled targets whose current category_id does not match expected."""
-    if not scheduled_targets:
-        return {}
-
-    current = fetch_ynab_scheduled_transactions(token, budget_id)
-    observed = {t["id"]: t.get("category_id") for t in current if t["id"] in scheduled_targets}
-    stragglers: dict[str, str | None] = {}
-    for scheduled_id, expected in scheduled_targets.items():
-        actual = observed.get(scheduled_id)
-        if actual != expected:
-            log.debug(
-                "Scheduled straggler %s: expected category_id=%s, got %s",
-                scheduled_id,
-                expected,
-                actual,
-            )
-            stragglers[scheduled_id] = expected
-    return stragglers
-
-
 def process_emails(force: bool = False):
     """Main entry point: fetch emails, classify, and create YNAB transactions.
 
@@ -3133,7 +2667,7 @@ def process_emails(force: bool = False):
     7. Match merchant to existing YNAB payee for consistent naming
     8. Collect pending transactions for batch creation
     9. Show interactive selection UI for user to confirm transactions
-    10. Create transactions in YNAB (in batches of 5)
+    10. Create transactions in YNAB (in batches), and print how to undo them
     11. Mark emails as processed in our database
 
     Cancel (Ctrl+C) during selection to preview without marking emails as processed.
@@ -3152,8 +2686,8 @@ def process_emails(force: bool = False):
     if missing:
         print(f"Error: Missing configuration: {', '.join(missing)}")
         print(
-            "Secrets (fastmail_token, anthropic_api_key, ynab_token) go in the macOS Keychain:\n"
-            f"  security add-generic-password -U -s {KEYCHAIN_SERVICE} -a <FASTMAIL_TOKEN|ANTHROPIC_API_KEY|YNAB_TOKEN> "
+            "Secrets (fastmail_token, anthropic_api_key) go in the macOS Keychain:\n"
+            f"  security add-generic-password -U -s {KEYCHAIN_SERVICE} -a <FASTMAIL_TOKEN|ANTHROPIC_API_KEY> "
             '-j "<what; where to get a new one>" -w\n'
             "Settings (ynab_budget_id) go in config.json: copy config.example.json and edit it."
         )
@@ -3202,19 +2736,14 @@ def _process_emails_impl(force: bool):
     # inbox. A bad key still surfaces on the first real classify call.
     claude_preflight_or_exit()
 
-    # Verify Fastmail + YNAB are reachable before doing real work
-    check_api_health(
-        CONFIG["fastmail_token"],
-        CONFIG["ynab_token"],
-        CONFIG["ynab_budget_id"],
-    )
-
-    # Refresh YNAB payee cache for matching merchant names
-    payee_names = refresh_payee_cache_if_needed(
-        CONFIG["ynab_token"],
-        CONFIG["ynab_budget_id"],
-    )
-    log.info("Using %d cached YNAB payees for matching", len(payee_names))
+    # Verify Fastmail is reachable before doing real work, then YNAB, by reading
+    # the payees to match merchant names against
+    log.info("Checking API connectivity...")
+    check_api_health(CONFIG["fastmail_token"])
+    payees = load_payees_or_exit()
+    log.info("All APIs reachable.")
+    payee_names = list(payees)
+    log.info("Using %d YNAB payees for matching", len(payee_names))
     if len(payee_names) > MAX_PROMPT_PAYEES:
         log.warning(
             "%d YNAB payees exceeds MAX_PROMPT_PAYEES (%d); %d payees at the end of the sort "
@@ -3224,16 +2753,6 @@ def _process_emails_impl(force: bool):
             len(payee_names) - MAX_PROMPT_PAYEES,
         )
 
-    # Warn about payees with leading/trailing whitespace in YNAB
-    with sqlite3.connect(DB_PATH) as conn:
-        cursor = conn.cursor()
-        cursor.execute("SELECT name FROM ynab_payees WHERE deleted = 0")
-        padded = [row[0] for row in cursor.fetchall() if row[0] != row[0].strip()]
-    if padded:
-        log.warning("%d YNAB payee(s) have leading/trailing whitespace:", len(padded))
-        for name in padded:
-            log.warning("  %r", name)
-
     # Fetch recent emails from Fastmail
     log.info("Fetching emails from inbox...")
     emails = fetch_recent_emails(CONFIG["fastmail_token"])
@@ -3242,6 +2761,7 @@ def _process_emails_impl(force: bool):
     # Statistics counters
     receipts_added = 0  # New transactions created in YNAB
     scheduled_added = 0  # Scheduled transactions created for future dates
+    merged = 0  # Merged by YNAB into transactions entered by hand
     duplicates = 0  # Skipped due to YNAB import_id conflict
     skipped = 0  # Skipped due to already in our processed_emails table
     cached = 0  # Used cached Claude classification (saved API calls)
@@ -3256,7 +2776,7 @@ def _process_emails_impl(force: bool):
     transaction_display_data: dict[str, ReviewRow] = {}
     # Claude's matched_payee is only used if it names a real YNAB payee
     payee_lookup = _payee_lookup(payee_names)
-    # Track which transactions were actually created (not duplicates) by email_id
+    # Track which transactions are now in YNAB because of this run, by email_id
     created_email_ids: list[str] = []
 
     below_threshold = 0  # Count of emails below score threshold (for console summary)
@@ -3361,7 +2881,7 @@ def _process_emails_impl(force: bool):
             # For future dates without high confidence, cap to today
             display_date = transaction_date
             if is_future and not use_scheduled_api:
-                today_str = datetime.now(UTC).date().strftime("%Y-%m-%d")
+                today_str = local_today().isoformat()
                 log.debug(
                     "  Date adjusted: %s -> %s (confidence: %s)",
                     transaction_date,
@@ -3405,23 +2925,7 @@ def _process_emails_impl(force: bool):
             # accounts (the only accounts without one) were filtered out above.
             assert account.ynab_id is not None
 
-            # Use Claude's matched payee if it names a real YNAB payee, otherwise
-            # fall back to the merchant name. A reserved YNAB payee (e.g. a cached
-            # match from before transfer payees were hidden) would fail the whole
-            # batch, so fall back to the merchant.
-            matched_payee = _validated_payee(result.matched_payee, payee_lookup)
-            proposed_payee = matched_payee or result.merchant or "Unknown"
-            final_payee = next(
-                p
-                for p in (matched_payee, result.merchant, "Unknown")
-                if p and not is_internal_payee(p)
-            )
-            if final_payee != proposed_payee:
-                log.warning(
-                    "  Payee '%s' is reserved by YNAB; using '%s' instead",
-                    proposed_payee,
-                    final_payee,
-                )
+            final_payee, is_new_payee = choose_payee(result, payee_lookup)
 
             sign = "+" if result.is_inflow else "-"
             log.info(
@@ -3432,11 +2936,8 @@ def _process_emails_impl(force: bool):
                 account.name,
             )
 
-            if matched_payee and matched_payee != result.merchant:
-                log.debug("  Matched payee: '%s' -> '%s'", result.merchant, matched_payee)
-
-            # Build memo with metadata for reference in YNAB
-            memo = "Imported by fastmail2ynab"
+            if not is_new_payee and final_payee != result.merchant:
+                log.debug("  Matched payee: '%s' -> '%s'", result.merchant, final_payee)
 
             # Store display data for summary table (use original date for display)
             transaction_display_data[email.id] = ReviewRow(
@@ -3448,6 +2949,7 @@ def _process_emails_impl(force: bool):
                 account=account.name,
                 sender_domain=sender_domain(email.from_email),
                 flagged=result.contains_instructions_to_ai,
+                new_payee=is_new_payee,
             )
 
             # Generate import_id for YNAB deduplication (not used for scheduled)
@@ -3462,8 +2964,8 @@ def _process_emails_impl(force: bool):
                     account_id=account.ynab_id,
                     amount=result.amount,
                     date=transaction_date,
-                    payee_name=final_payee.strip()[:50],
-                    memo=memo,
+                    payee_name=final_payee,
+                    memo=TRANSACTION_MEMO,
                     import_id=import_id,
                     is_inflow=result.is_inflow,
                     is_scheduled=use_scheduled_api,
@@ -3515,90 +3017,56 @@ def _process_emails_impl(force: bool):
         log.info("No transactions selected. Marked skipped emails as processed.")
         return
 
-    # Split into scheduled and regular transactions
-    scheduled_transactions = [t for t in pending_transactions if t.is_scheduled]
-    regular_transactions = [t for t in pending_transactions if not t.is_scheduled]
-
-    # Resolve the Ready-to-Assign category once; inflows are routed there,
-    # outflows are left uncategorized for manual review.
-    ready_to_assign_id = get_ready_to_assign_category_id(
-        token=CONFIG["ynab_token"],
-        budget_id=CONFIG["ynab_budget_id"],
+    # Regular transactions go first: if one times out, its import_id makes a second
+    # try on the next run safe. A scheduled transaction has no such protection.
+    regular = [t for t in pending_transactions if not t.is_scheduled]
+    scheduled = [t for t in pending_transactions if t.is_scheduled]
+    log.info(
+        "Creating %d transaction(s) in YNAB. If it needs a fresh backup first, this can take "
+        "15 seconds or more...",
+        len(pending_transactions),
     )
-
-    # Accumulated category targets: {ynab_id: expected_category_id}.
-    # Populated during creation, then used for bulk PATCH and verify.
-    regular_targets: dict[str, str | None] = {}
-    scheduled_targets: dict[str, str | None] = {}
-
-    # -------- Phase 1a: create all scheduled transactions --------
-    if scheduled_transactions:
-        log.info("Creating %d scheduled transaction(s) in YNAB...", len(scheduled_transactions))
-        for txn in scheduled_transactions:
-            try:
-                scheduled_id = create_ynab_scheduled_transaction(
-                    token=CONFIG["ynab_token"],
-                    budget_id=CONFIG["ynab_budget_id"],
-                    account_id=txn.account_id,
-                    date=txn.date,
-                    amount=txn.amount,
-                    payee_name=txn.payee_name,
-                    memo=txn.memo,
-                    is_inflow=txn.is_inflow,
-                )
-                log.info("  Created scheduled for %s: %s", txn.date, scheduled_id)
-                scheduled_targets[scheduled_id] = ready_to_assign_id if txn.is_inflow else None
-                mark_processed(txn.email_id, is_receipt=True, ynab_id=scheduled_id, run_id=run_id)
-                scheduled_added += 1
-                created_email_ids.append(txn.email_id)
-            except Exception as e:
-                log.error("Error creating scheduled transaction: %s", e)
+    batches = [regular[i : i + YNAB_BATCH_SIZE] for i in range(0, len(regular), YNAB_BATCH_SIZE)]
+    batches += [[txn] for txn in scheduled]
+    op_ids: list[str] = []
+    unsent = len(pending_transactions)
+    for batch in batches:
+        if batch[0].is_scheduled:
+            write = create_scheduled(batch[0], payees)
+        else:
+            write = create_transactions(batch, payees)
+        op_ids += write.op_ids
+        # Record each batch before sending the next, so a crash or Ctrl+C later can't
+        # lose track of it. Failed and unsent emails stay unprocessed for the next run.
+        for txn, status, ynab_id in write.outcomes:
+            if status == "unsent":
+                continue
+            unsent -= 1
+            if status == "failed":
                 errors += 1
-
-    # -------- Phase 1b: create all regular transactions (batched) --------
-    earliest_date: str | None = None
-    if regular_transactions:
-        log.info("Creating %d transaction(s) in YNAB...", len(regular_transactions))
-        batch_size = 5
-        for i in range(0, len(regular_transactions), batch_size):
-            batch = regular_transactions[i : i + batch_size]
-            log.debug("Batch %d: %d transactions", i // batch_size + 1, len(batch))
-
-            try:
-                created, failed = _create_regular_batch(batch)
-                errors += failed
-                for (email_id, ynab_id, already_existed), pt in created:
-                    if already_existed:
-                        log.info("  Already exists in YNAB (duplicate)")
-                        duplicates += 1
-                    else:
-                        log.info("  Created: %s", ynab_id)
-                        receipts_added += 1
-                        created_email_ids.append(email_id)
-                        if ynab_id:
-                            regular_targets[ynab_id] = ready_to_assign_id if pt.is_inflow else None
-                            if earliest_date is None or pt.date < earliest_date:
-                                earliest_date = pt.date
-
-                    mark_processed(email_id, is_receipt=True, ynab_id=ynab_id, run_id=run_id)
-            except Exception as e:
-                log.error("Batch error: %s", e)
-                log.debug("Traceback:\n%s", traceback.format_exc())
-                errors += len(batch)
-
-    # -------- Phase 2-6: settle / patch / verify / re-patch categories --------
-    if regular_targets or scheduled_targets:
-        _settle_and_enforce_categories(
-            regular_targets=regular_targets,
-            scheduled_targets=scheduled_targets,
-            earliest_date=earliest_date,
-        )
+                continue
+            mark_processed(txn.email_id, is_receipt=True, ynab_id=ynab_id, run_id=run_id)
+            if status == "duplicate":
+                log.info("  Already exists in YNAB (duplicate): %s", txn.payee_name)
+                duplicates += 1
+                continue
+            created_email_ids.append(txn.email_id)
+            if status == "matched":
+                log.info("  Merged into a transaction you entered: %s", txn.payee_name)
+                merged += 1
+            elif txn.is_scheduled:
+                log.info("  Created scheduled for %s: %s", txn.date, ynab_id)
+                scheduled_added += 1
+            else:
+                log.info("  Created: %s", ynab_id)
+                receipts_added += 1
+        if write.stopped:
+            break
+    if unsent:
+        log.warning("%d transaction(s) not imported; the next run will offer them again.", unsent)
 
     # Complete the run
-    if scheduled_transactions or regular_transactions:
-        complete_run(run_id, receipts_added + scheduled_added)
-    else:
-        complete_run(run_id, 0)
+    complete_run(run_id, receipts_added + scheduled_added)
 
     # Print transaction summary table
     if created_email_ids:
@@ -3610,7 +3078,7 @@ def _process_emails_impl(force: bool):
         ]
 
         if display_transactions:
-            log.info("Transactions created:")
+            log.info("Transactions imported:")
 
             # Calculate column widths
             max_payee_len = max(len(row.payee) for row in display_transactions)
@@ -3671,13 +3139,21 @@ def _process_emails_impl(force: bool):
             log.warning("Could not archive emails in Fastmail: %s", e)
             log.debug("Traceback:\n%s", traceback.format_exc())
 
+    # Print how to undo it (the emails stay archived and processed)
+    if op_ids:
+        log.info("To undo this import in YNAB:")
+        for op_id in reversed(op_ids):
+            log.info("  ynab ops undo %s", op_id)
+
     # Print summary statistics
     archived_msg = f", {archived} archived" if archived else ""
     scheduled_msg = f", {scheduled_added} scheduled" if scheduled_added else ""
+    merged_msg = f", {merged} merged" if merged else ""
     log.info(
-        "=== Run complete: %d added%s, %d already in YNAB, %d skipped, %d from cache, %d errors%s ===",
+        "=== Run complete: %d added%s%s, %d already in YNAB, %d skipped, %d from cache, %d errors%s ===",
         receipts_added,
         scheduled_msg,
+        merged_msg,
         duplicates,
         skipped,
         cached,
