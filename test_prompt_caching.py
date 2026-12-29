@@ -40,7 +40,6 @@ import fastmail2ynab as fm
 RECEIPT = json.dumps(
     {
         "checklist": {key: weight > 0 for key, weight in fm.CHECKLIST_WEIGHTS.items()},
-        "score": 10,
         "direction": "outflow",
         "merchant": "Apple",
         "matched_payee": "Apple",
@@ -153,6 +152,36 @@ def test_instruction_follows_the_tool_result() -> None:
     assert "Classify" in blocks[1]["text"], blocks[1]
 
 
+def test_arrival_date_is_in_the_instruction_only() -> None:
+    emails = [_email(1), _email(2)]
+    emails[1].received_at = "2026-12-01T17:00:00Z"
+    first, second = _requests(*emails)
+    assert first["system"] == second["system"]
+    for request, arrived in ((first, "Saturday, 2026-10-24"), (second, "Tuesday, 2026-12-01")):
+        email_blocks, instruction = request["messages"][2]["content"]
+        assert f"The email arrived on {arrived}" in instruction["text"], instruction
+        assert arrived not in json.dumps(email_blocks), email_blocks
+        assert arrived not in _system_text(request)
+
+
+def test_unusable_arrival_date_is_left_out() -> None:
+    email = _email(1)
+    email.received_at = "garbage"
+    instruction = _requests(email)[0]["messages"][2]["content"][1]["text"]
+    assert instruction == "Classify the email as the system prompt describes.", instruction
+
+
+def test_claude_is_not_asked_for_a_score() -> None:
+    (request,) = _requests(_email(1))
+    schema = request["output_config"]["format"]["schema"]
+    assert "score" not in schema["properties"] and "score" not in schema["required"], schema
+    system_text = _system_text(request)
+    assert '"score"' not in system_text and "SCORING FORMULA" not in system_text
+    for key, weight in fm.CHECKLIST_WEIGHTS.items():
+        assert f"`{key}` - " in system_text, key
+        assert f"`{key}`: {weight:+d}" not in system_text, key
+
+
 def test_body_cannot_fake_a_header() -> None:
     """A body with a fake SUBJECT line or a closing quote stays inside `body`."""
     email = fm.Email(
@@ -215,6 +244,9 @@ def main() -> None:
         test_tools_are_identical_and_never_called,
         test_email_is_only_in_the_tool_result,
         test_instruction_follows_the_tool_result,
+        test_arrival_date_is_in_the_instruction_only,
+        test_unusable_arrival_date_is_left_out,
+        test_claude_is_not_asked_for_a_score,
         test_body_cannot_fake_a_header,
         test_body_is_truncated,
         test_policy_is_in_the_system_block,

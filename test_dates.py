@@ -69,6 +69,18 @@ def test_evening_run_uses_the_local_today() -> None:
         assert fm.validate_transaction_date(None, moment) == (today, False)
 
 
+def test_received_date_is_local() -> None:
+    for received_at, expected in (
+        ("2026-12-28T02:17:00Z", "2026-12-27"),  # 9:17 PM the day before, in winter
+        ("2026-07-05T00:30:00Z", "2026-07-04"),  # 8:30 PM the day before, in summer
+        ("2026-12-01T15:00:00Z", "2026-12-01"),
+    ):
+        received = fm.received_date(received_at)
+        assert received is not None and received.isoformat() == expected, received
+    for bad in ("", "garbage", None):
+        assert fm.received_date(bad) is None, bad  # type: ignore[arg-type]
+
+
 def test_unusable_dates_fall_back_to_the_email() -> None:
     _at("2026-12-28T15:00:00+00:00")
     for bad in ("not a date", "2015-01-01", "2028-01-01"):
@@ -86,6 +98,7 @@ def main() -> None:
             test_evening_email_keeps_its_local_date,
             test_daytime_email_is_unchanged,
             test_evening_run_uses_the_local_today,
+            test_received_date_is_local,
             test_unusable_dates_fall_back_to_the_email,
         ):
             test()

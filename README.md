@@ -152,7 +152,9 @@ Each email is scored 1-10 by a deterministic formula in the script. Claude fills
 - **6-7**: Probably a transaction but missing some details
 - **8-10**: Clearly a financial transaction with amount and merchant
 
-Emails scoring 6 or higher (by default) are imported into YNAB. Computing the score in code rather than reading it from Claude's response makes scoring stable across model versions and across runs of the same email.
+Emails scoring 6 or higher (by default) are imported into YNAB. Claude is never asked for a score. Computing it in code makes scoring stable across model versions and across runs of the same email.
+
+The script sends the first email alone, then up to six at a time. A run with 40 new emails takes about half a minute to classify.
 
 ## Duplicates
 
@@ -176,7 +178,7 @@ Check any row you want to import anyway. It gets its own transaction, even next 
 Anyone can put an email in your inbox, so the script treats every email as untrusted data, never as instructions. It follows Anthropic's guidance on [indirect prompt injection](https://platform.claude.com/docs/en/test-and-evaluate/strengthen-guardrails/mitigate-jailbreaks):
 
 - The email reaches Claude JSON-encoded, inside the result of a `read_email` tool call the script writes itself. A body can't fake a new subject line or break out of a delimiter.
-- The system prompt tells Claude that the email's text is data. If the email tries to instruct an AI (how to score it, which payee or account to pick), Claude ignores it and sets `contains_instructions_to_ai`.
+- The system prompt tells Claude that the email's text is data. If the email tries to instruct an AI (how to classify it, which payee or account to pick), Claude ignores it and sets `contains_instructions_to_ai`.
 - A flagged email logs a warning. If it still makes the review list, its row starts unchecked and is labeled `[!] possible injection`.
 - Every review row shows the sender's domain, so an "Apple" receipt from `apple-secure-verify.xyz` stands out.
 - A payee Claude picks is used only if it really exists in YNAB. Anything else falls back to the merchant name from the email.
@@ -244,7 +246,7 @@ For bills with autopay due dates in the future (like "Due Date: Feb 19, 2026"), 
 - **"certain" confidence**: The email explicitly states the exact date (e.g., "Due Date: Feb 19, 2026"). Creates a one-time scheduled transaction for that future date.
 - **"likely" or unknown confidence**: The date is implied or uncertain. The transaction is created with today's date instead.
 
-Dates are in your computer's time zone. An email with no transaction date uses the day it arrived.
+Dates are in your computer's time zone. An email with no transaction date uses the day it arrived. Claude is also told that day, so it can read dates like 3/4/2026, dates with no year, and "yesterday" correctly.
 
 This prevents incorrect future-dated transactions while properly handling autopay bills where the due date is clearly stated.
 
@@ -313,6 +315,10 @@ YNAB's internal payees (`Transfer : <account>`, `Starting Balance`, and the bala
 
 **"Could not find Inbox"**
 - Verify your Fastmail token has mail read permissions
+
+**"Claude API outage" or "Claude API auth"**
+- `outage` means Claude was unreachable, overloaded, or rate limiting. `auth` means the API key was rejected
+- The script starts no more classifications. Everything already classified still goes to the review list, and the next run picks up the rest
 
 **"Can't read payees from YNAB" or "Can't read existing transactions from YNAB"**
 - The message says what went wrong and how to fix it. For a token problem, run `ynab auth login`

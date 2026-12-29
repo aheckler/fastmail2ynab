@@ -38,7 +38,7 @@ from anthropic.types import Message, RefusalStopDetails, TextBlock, ThinkingBloc
 
 from fastmail2ynab import CHECKLIST_WEIGHTS, _classification_from_message, _response_text
 
-SAMPLE_JSON = '{"score": 10, "direction": "outflow", "merchant": "Obsidian"}'
+SAMPLE_JSON = '{"amount": 10, "direction": "outflow", "merchant": "Obsidian"}'
 
 
 def _message(
@@ -80,14 +80,14 @@ def test_text_only() -> None:
 
 def test_multiple_text_blocks_are_joined() -> None:
     """A split response is concatenated, not truncated to the first block."""
-    message = _message(_text('{"score": 10,'), _text(' "merchant": "Kagi"}'))
+    message = _message(_text('{"amount": 10,'), _text(' "merchant": "Kagi"}'))
     assert json.loads(_response_text(message))["merchant"] == "Kagi"
 
 
 def test_thinking_between_text_blocks() -> None:
     """Interleaved thinking is dropped wherever it appears."""
-    message = _message(_text('{"score":'), _thinking(), _text(" 10}"))
-    assert json.loads(_response_text(message))["score"] == 10
+    message = _message(_text('{"amount":'), _thinking(), _text(" 10}"))
+    assert json.loads(_response_text(message))["amount"] == 10
 
 
 def test_surrounding_whitespace_stripped() -> None:
@@ -118,7 +118,6 @@ TRANSIENT_PREFIXES = ("Failed to parse", "Parse error", "Failed to compute")
 # A full schema-shaped response: an Apple receipt that scores 10.
 RECEIPT = {
     "checklist": {key: weight > 0 for key, weight in CHECKLIST_WEIGHTS.items()},
-    "score": 10,
     "direction": "outflow",
     "merchant": "Apple",
     "matched_payee": "Apple",
