@@ -93,7 +93,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
-from typing import NamedTuple, NoReturn
+from typing import Literal, NamedTuple, NoReturn
 
 # Third-party
 import anthropic
@@ -359,7 +359,11 @@ def load_accounts(script_dir: Path) -> list["Account"]:
 
 
 # Claude model used for classification
-CLAUDE_MODEL = "claude-sonnet-5-5"
+CLAUDE_MODEL = "claude-sonnet-5-6"
+
+# How much Claude thinks before it answers. Always set it: the model's default
+# has changed between versions.
+CLAUDE_EFFORT: Literal["low", "medium", "high"] = "medium"
 
 # Emails sent to Claude at the same time. Replaying the call times of a 36-email
 # run, 6 at once cut 133 seconds to about 30, and 10 at once only to about 23.
@@ -2036,7 +2040,7 @@ def classify_email(
         messages=_classification_messages(email),
         thinking={"type": "adaptive"},  # explicit; also the model's default
         output_config={
-            "effort": "high",
+            "effort": CLAUDE_EFFORT,
             "format": {"type": "json_schema", "schema": CLASSIFICATION_SCHEMA},
         },
     )
@@ -2065,6 +2069,8 @@ def _classification_from_message(
     - "max_tokens": the response was cut off, so it is treated as failed even
       if the text happens to parse. Returns a "Failed to parse" result, which
       the caller treats as transient and retries next run.
+    - "schema_enforcement_failed": Claude's output never matched the schema, so
+      whatever text came back is unusable. Transient, like "max_tokens".
 
     Otherwise the text is the JSON that `output_config.format` guarantees.
     Any `reasoning` starting with "Failed to parse", "Parse error", or
@@ -2084,6 +2090,14 @@ def _classification_from_message(
     if message.stop_reason == "max_tokens":
         log.warning("  Claude hit max_tokens; will retry next run: %s", subject[:50])
         return ClassificationResult(score=0, reasoning="Failed to parse: response hit max_tokens")
+
+    if message.stop_reason == "schema_enforcement_failed":
+        log.warning(
+            "  Claude's answer didn't fit the schema; will retry next run: %s", subject[:50]
+        )
+        return ClassificationResult(
+            score=0, reasoning="Failed to parse: response didn't match the schema"
+        )
 
     response_text = _response_text(message)
     try:

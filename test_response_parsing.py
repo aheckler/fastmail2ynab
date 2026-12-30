@@ -25,8 +25,8 @@ Uses the real anthropic block classes, not stand-ins, since the bug was
 about those exact types.
 
 The _classification_from_message() tests pin the stop_reason handling:
-a refusal is a final (cacheable) score-0 result, a max_tokens stop is a
-transient failure even when its text parses, and text that isn't one JSON
+a refusal is a final (cacheable) score-0 result, a max_tokens or
+schema_enforcement_failed stop is a transient failure even when its text parses, and text that isn't one JSON
 object is a transient failure, never a first-{-to-last-} regex merge.
 
 Run with:  uv run test_response_parsing.py
@@ -160,6 +160,13 @@ def test_classify_max_tokens_is_transient_even_with_valid_json() -> None:
     assert (result.reasoning or "").startswith(TRANSIENT_PREFIXES), result.reasoning
 
 
+def test_classify_schema_failure_is_transient_even_with_valid_json() -> None:
+    message = _message(_text(json.dumps(RECEIPT)), stop_reason="schema_enforcement_failed")
+    result = _classification_from_message(message, "Your receipt from Apple")
+    assert result.score == 0, result
+    assert (result.reasoning or "").startswith(TRANSIENT_PREFIXES), result.reasoning
+
+
 def test_classify_refusal_is_final_with_category() -> None:
     details = RefusalStopDetails(type="refusal", category="general_harms")
     message = _message(stop_reason="refusal", stop_details=details)
@@ -204,6 +211,7 @@ def main() -> None:
         test_classify_injection_flag_parses,
         test_classify_injection_flag_defaults_false,
         test_classify_max_tokens_is_transient_even_with_valid_json,
+        test_classify_schema_failure_is_transient_even_with_valid_json,
         test_classify_refusal_is_final_with_category,
         test_classify_refusal_without_details,
         test_classify_draft_then_final_json_is_transient,
