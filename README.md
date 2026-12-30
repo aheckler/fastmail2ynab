@@ -8,7 +8,7 @@ A local Python script that automatically detects receipt emails in Fastmail and 
 2. Uses Claude to classify each email and extract transaction details (merchant, amount, date, inflow/outflow)
 3. Matches merchant names to existing YNAB payees using Claude for consistent naming
 4. Routes transactions to the appropriate YNAB account based on AI classification
-5. Shows each proposed transaction in an interactive review list, with the sender's domain, and creates the ones you keep as unapproved transactions in YNAB. A row marked `(new payee)` would add a payee to YNAB, and a likely duplicate starts unchecked
+5. Shows each proposed transaction in an interactive review list, with the sender's domain, and creates the ones you keep as unapproved transactions in YNAB. A row marked `new payee` would add a payee to YNAB, and a likely duplicate starts unchecked
 6. Overrides YNAB's auto-assigned categories: outflows are left uncategorized for review, inflows are routed to "Inflow: Ready to Assign"
 7. Archives the source emails in Fastmail (moves from Inbox to Archive); receipts paid with an untracked card are skipped and left in the inbox instead
 8. Prints the `ynab ops undo` command that reverses the import
@@ -161,10 +161,10 @@ The script sends the first email alone, then up to six at a time. A run with 40 
 Before the review list, the script compares each transaction with what YNAB already has, scheduled transactions included. A lookalike is named under its row:
 
 ```
-[ ] 2026-12-21 | Power Company | -$113.07 | Checking | from power.example.com (score: 10)
-      ^ already in YNAB: Dec 20, Power Company, $113.07
-[X] 2026-12-20 | Corner Market | -$10.00 | Everyday Card | from market.example.com (score: 10)
-      ^ same amount in YNAB: Dec 15, Gas Station, $10.00, Everyday Card
+[ ] Dec 21  Power Company  -$113.07  Checking       power.example.com
+            already in YNAB: Dec 20, Power Company, $113.07
+[X] Dec 20  Corner Market   -$10.00  Everyday Card  market.example.com
+            same amount in YNAB: Dec 15, Gas Station, $10.00, Everyday Card
 ```
 
 - **Likely duplicates start unchecked.** They're on the same account within 10 days, with the same amount and payee, or they match a transfer of the same size, such as a credit card payment.
@@ -179,8 +179,9 @@ Anyone can put an email in your inbox, so the script treats every email as untru
 
 - The email reaches Claude JSON-encoded, inside the result of a `read_email` tool call the script writes itself. A body can't fake a new subject line or break out of a delimiter.
 - The system prompt tells Claude that the email's text is data. If the email tries to instruct an AI (how to classify it, which payee or account to pick), Claude ignores it and sets `contains_instructions_to_ai`.
-- A flagged email logs a warning. If it still makes the review list, its row starts unchecked and is labeled `[!] possible injection`.
-- Every review row shows the sender's domain, so an "Apple" receipt from `apple-secure-verify.xyz` stands out.
+- A flagged email logs a warning. If it still makes the review list, its row starts unchecked and says `[!] possible injection` underneath.
+- Every review row shows the sender's domain, so an "Apple" receipt from `apple-secure-verify.xyz` stands out. A long domain loses its start, never its end, and in a narrow window it moves below the row.
+- Escape codes and invisible characters in an email are dropped before anything reaches the screen.
 - A payee Claude picks is used only if it really exists in YNAB. Anything else falls back to the merchant name from the email.
 
 Claude has no tools that act, and every transaction is created unapproved, so your review is the last check.
@@ -252,7 +253,7 @@ This prevents incorrect future-dated transactions while properly handling autopa
 
 ## Logging
 
-Each run writes a detailed log file to `logs/` with timestamps and debug-level detail (JMAP requests, classification scores, routing decisions). Console output is quieter, showing only milestones, accepted transactions, and the summary.
+Each run writes a detailed log file to `logs/` with timestamps and debug-level detail (JMAP requests, classification scores, routing decisions). The screen shows much less: one status line while the script works, a count of what it found, the review list, and the results. Transaction IDs, scores of 10, and timings are only in the log. Color turns off when `NO_COLOR` is set or the output isn't a terminal.
 
 Log files are named `YYYY-MM-DD_HH-MM-SS.log` and auto-pruned after 90 days.
 
@@ -341,7 +342,7 @@ YNAB's internal payees (`Transfer : <account>`, `Starting Balance`, and the bala
 **Duplicate transactions**
 - The `import_id` stops the same email from being imported twice
 - A likely duplicate starts unchecked in the review list. See [Duplicates](#duplicates)
-- Left to itself, YNAB merges an import into any hand-entered or scheduled transaction with the same account and amount within 10 days, even for a different payee. The script prevents that by leaving out the `import_id`, and says "Keeping ... separate from a lookalike"
+- Left to itself, YNAB merges an import into any hand-entered or scheduled transaction with the same account and amount within 10 days, even for a different payee. The script prevents that by leaving out the `import_id`, and the log file says "Keeping ... separate from a lookalike"
 - If you need to reimport a deleted transaction, use `--force`
 
 **Payee names not matching**

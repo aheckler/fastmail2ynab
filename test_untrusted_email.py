@@ -18,7 +18,8 @@ Any sender can put an email in the inbox, so the review step and the payee
 choice must not take Claude's word for everything:
 
 - `_validated_payee` keeps matched_payee only if it names a real YNAB payee.
-- `_review_label` shows the sender's domain and flags a possible injection.
+- The review list shows the sender's domain, flags a possible injection, and
+  prints no escape codes from an email.
 - `contains_instructions_to_ai` survives the classification cache round trip.
 
 The cache test points DB_PATH at a scratch file, so the real database is
@@ -74,29 +75,43 @@ def _row(flagged: bool, new_payee: bool = False) -> fm.ReviewRow:
     )
 
 
-def test_review_label_shows_sender() -> None:
-    label = fm._review_label(_row(flagged=False))
-    assert "from apple-secure-verify.xyz" in label, label
-    assert "-$499.00" in label and "Fidelity Card" in label and "score: 10" in label, label
-    assert not label.startswith(fm.INJECTION_LABEL_PREFIX), label
+def _title(row: fm.ReviewRow, width: int = 120) -> str:
+    columns = fm._fit_columns([row], width - fm.REVIEW_INDENT - 1, show_sender=True)
+    return "".join(text for _, text in fm._review_title(row, columns, width))
 
 
-def test_review_label_flags_injection() -> None:
-    label = fm._review_label(_row(flagged=True))
-    assert label.startswith(fm.INJECTION_LABEL_PREFIX), label
+def test_review_row_shows_sender_at_any_width() -> None:
+    title = _title(_row(flagged=False))
+    assert "\n" not in title and title.endswith("apple-secure-verify.xyz"), title
+    assert "-$499.00" in title and "Fidelity Card" in title, title
+    assert "from apple-secure-verify.xyz" in _title(_row(flagged=False), width=50)
 
 
-def test_review_label_marks_a_new_payee() -> None:
-    assert fm._review_label(_row(flagged=False, new_payee=True)).endswith("(new payee)")
-    assert "new payee" not in fm._review_label(_row(flagged=False))
+def test_long_sender_keeps_the_registered_domain() -> None:
+    row = _row(flagged=False)._replace(sender_domain="apple.com.id.receipts.secure-verify.xyz")
+    title = _title(row)
+    assert "secure-verify.xyz" in title and "apple.com.id" not in title, title
 
 
-def test_review_label_names_a_lookalike() -> None:
-    row = _row(flagged=False, new_payee=True)._replace(duplicate="already in YNAB: Nov 26, Apple")
-    first, second = fm._review_label(row).split("\n")
-    assert first.endswith("(new payee)")
-    assert second.strip() == "^ already in YNAB: Nov 26, Apple"
-    assert "\n" not in fm._review_label(_row(flagged=False))
+def test_review_row_flags_injection() -> None:
+    assert fm.INJECTION_NOTE in _title(_row(flagged=True))
+    assert "injection" not in _title(_row(flagged=False))
+
+
+def test_review_row_marks_a_new_payee() -> None:
+    assert "new payee" in _title(_row(flagged=False, new_payee=True))
+    assert "new payee" not in _title(_row(flagged=False))
+
+
+def test_review_row_names_a_lookalike() -> None:
+    row = _row(flagged=False)._replace(duplicate="already in YNAB: Nov 26, Apple")
+    _, second = _title(row).split("\n")
+    assert second.strip() == "already in YNAB: Nov 26, Apple"
+
+
+def test_escape_codes_never_reach_the_screen() -> None:
+    row = _row(flagged=False)._replace(payee="Ap\x1b[2Jple\u202e", duplicate="x\x1b[8my")
+    assert "\x1b" not in _title(row) and "\u202e" not in _title(row)
 
 
 def test_flag_survives_cache_round_trip() -> None:
@@ -126,10 +141,12 @@ def main() -> None:
         test_payee_case_mismatch_returns_ynab_spelling,
         test_invented_payee_is_dropped,
         test_sender_domain,
-        test_review_label_shows_sender,
-        test_review_label_flags_injection,
-        test_review_label_marks_a_new_payee,
-        test_review_label_names_a_lookalike,
+        test_review_row_shows_sender_at_any_width,
+        test_long_sender_keeps_the_registered_domain,
+        test_review_row_flags_injection,
+        test_review_row_marks_a_new_payee,
+        test_review_row_names_a_lookalike,
+        test_escape_codes_never_reach_the_screen,
         test_flag_survives_cache_round_trip,
     ]
     for test in tests:

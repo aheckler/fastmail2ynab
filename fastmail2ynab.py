@@ -80,9 +80,11 @@ import json
 import logging
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 import traceback
@@ -101,6 +103,7 @@ import html2text
 import questionary
 import requests
 from claude_preflight import api_error_kind, check
+from prompt_toolkit.utils import get_cwidth  # comes with questionary
 
 # =============================================================================
 # Configuration & Constants
@@ -439,11 +442,88 @@ log = logging.getLogger("fastmail2ynab")
 # =============================================================================
 
 
-class _ConsoleFilter(logging.Filter):
-    """Filter that suppresses log records tagged with console=False."""
+# Pass as `extra` to log a line to the file but not the screen
+FILE_ONLY = {"console": False}
+# Pass as `extra` for a heading on the screen: bold, with a blank line above
+HEADING = {"heading": True}
+
+
+def _printable(text: str) -> str:
+    """Drop control and invisible characters, which could restyle or hide text on screen.
+
+    Subjects, merchants, and sender addresses all come from email anyone can send.
+    """
+    return "".join(char for char in text if char.isprintable())
+
+
+class _Console(logging.StreamHandler):
+    """The screen: log lines, with a status line below them that each update replaces.
+
+    The status line shows only in a real terminal. Colors also need NO_COLOR unset.
+    Log messages lose any escape codes, so an email can't style or erase output.
+    """
+
+    CLEAR_LINE = "\r\x1b[2K"
+    PREFIXES = ((logging.ERROR, "Error: ", "1;31"), (logging.WARNING, "Warning: ", "1;33"))
+
+    def __init__(self, stream) -> None:
+        super().__init__(stream)
+        self.live = stream.isatty() and os.environ.get("TERM") != "dumb"
+        self.color = self.live and not os.environ.get("NO_COLOR")
+        self.status_text = ""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        return getattr(record, "console", True)
+        return getattr(record, "console", True) and bool(super().filter(record))
+
+    def _paint(self, text: str, code: str) -> str:
+        return f"\x1b[{code}m{text}\x1b[0m" if self.color else text
+
+    def format(self, record: logging.LogRecord) -> str:
+        text = "\n".join(_printable(line) for line in record.getMessage().split("\n"))
+        for level, prefix, code in self.PREFIXES:
+            if record.levelno >= level:
+                return self._paint(prefix, code) + text.strip()
+        if getattr(record, "heading", False):
+            return "\n" + self._paint(text, "1")
+        return text
+
+    def _draw_status(self) -> None:
+        text = _cut(self.status_text, shutil.get_terminal_size().columns - 1)
+        self.stream.write(self.CLEAR_LINE + (self._paint(text, "2") if text else ""))
+        self.stream.flush()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        """Print a log line above the status line. The caller holds the handler's lock."""
+        if self.status_text:
+            self.stream.write(self.CLEAR_LINE)
+        super().emit(record)
+        if self.status_text:
+            self._draw_status()
+
+    def set_status(self, text: str) -> None:
+        if not self.live or text == self.status_text:
+            return
+        self.acquire()
+        try:
+            self.status_text = text
+            self._draw_status()
+        finally:
+            self.release()
+
+
+# Set by setup_logging()
+_console: _Console | None = None
+
+
+def _status(text: str = "") -> None:
+    """Show what the run is doing right now, or clear it. Never goes to the log file."""
+    if _console:
+        _console.set_status(text)
+
+
+def _count(number: int, noun: str) -> str:
+    """ "1 email", "2 emails"."""
+    return f"{number} {noun}" if number == 1 else f"{number} {noun}s"
 
 
 def prune_old_logs() -> int:
@@ -478,8 +558,7 @@ def setup_logging(run_id: str) -> Path:
     """Configure file and console logging for this run.
 
     Creates a log file in LOG_DIR with DEBUG-level detail. Console output
-    goes to stderr at INFO level with a filter that suppresses lines
-    tagged with console=False.
+    goes to stderr at INFO level, without the lines tagged FILE_ONLY.
 
     Args:
         run_id: The unique run ID to include in the log header.
@@ -507,15 +586,14 @@ def setup_logging(run_id: str) -> Path:
     )
     log.addHandler(file_handler)
 
-    # Console handler: INFO+ to stderr, no timestamps, with console filter
-    console_handler = logging.StreamHandler(sys.stderr)
-    console_handler.setLevel(logging.INFO)
-    console_handler.setFormatter(logging.Formatter("%(message)s"))
-    console_handler.addFilter(_ConsoleFilter())
-    log.addHandler(console_handler)
+    # Console handler: INFO+ to stderr, no timestamps
+    global _console
+    _console = _Console(sys.stderr)
+    _console.setLevel(logging.INFO)
+    log.addHandler(_console)
 
     # Log run start and pruning info
-    log.info("=== Run %s started ===", run_id)
+    log.info("=== Run %s started ===", run_id, extra=FILE_ONLY)
     if pruned:
         log.debug("Pruned %d old log file(s)", pruned)
 
@@ -629,7 +707,8 @@ class ReviewRow(NamedTuple):
     trying to instruct it, which starts unchecked in the review list. new_payee
     marks a payee YNAB doesn't have yet, which importing would create. duplicate
     says which transaction this one looks like, if any; when likely_duplicate is
-    also set, the row starts unchecked.
+    also set, the row starts unchecked. scheduled marks a future-dated bill, which
+    becomes a scheduled transaction.
     """
 
     date: str
@@ -643,6 +722,7 @@ class ReviewRow(NamedTuple):
     new_payee: bool = False
     duplicate: str = ""
     likely_duplicate: bool = False
+    scheduled: bool = False
 
 
 @dataclass
@@ -1589,7 +1669,7 @@ def check_api_health(fastmail_token: str) -> None:
         get_jmap_session(fastmail_token)
     except requests.RequestException as e:
         log.error("Fastmail API is unreachable: %s", e)
-        log.error("Check https://www.fastmailstatus.com for service status.")
+        log.info("Check https://www.fastmailstatus.com for service status.")
         sys.exit(1)
 
 
@@ -1597,7 +1677,7 @@ def _exit_without_ynab(what: str, error: "YnabCliError") -> NoReturn:
     """End the run because something couldn't be read from YNAB."""
     log.error("Can't read %s from YNAB: %s", what, error)
     if error.exit_code == YNAB_EXIT_TEMPORARY:
-        log.error("Check https://status.ynab.com for service status.")
+        log.info("Check https://status.ynab.com for service status.")
     sys.exit(1)
 
 
@@ -2208,6 +2288,12 @@ def _classify_emails(
             except sqlite3.Error as e:
                 outcome = e
         outcomes[email.id] = outcome
+        show_progress()
+
+    def show_progress() -> None:
+        _status(f"Claude is reading {_count(len(emails), 'email')}: {len(outcomes)} done...")
+
+    show_progress()
 
     # One at a time until a response arrives, which means the prompt is cached
     waiting = list(emails)
@@ -2940,22 +3026,168 @@ def choose_payee(result: ClassificationResult, payee_lookup: dict[str, str]) -> 
     return known or "Unknown", known is None
 
 
-INJECTION_LABEL_PREFIX = "[!] possible injection | "
-DUPLICATE_LINE_PREFIX = "         ^ "
+# =============================================================================
+# Review List and Results
+# =============================================================================
+
+INJECTION_NOTE = "[!] possible injection: this email has text aimed at an AI"
+
+# The widest a payee or sender gets, and the narrowest either is cut to before
+# the senders move below their rows
+MAX_TEXT_WIDTH = 30
+MIN_TEXT_WIDTH = 20
+
+# questionary puts a pointer (3 columns) and a checkbox (4) before each row
+REVIEW_INDENT = 7
+
+REVIEW_STYLE = questionary.Style(
+    [
+        ("question", "bold"),
+        ("instruction", "dim"),
+        ("pointer", "fg:ansicyan bold"),
+        # prompt_toolkit's default reverses the colors of every checked row
+        ("selected", "noreverse fg:ansigreen"),
+        ("sender", "dim"),
+        ("note", "dim"),
+        ("duplicate", "fg:ansiyellow"),
+        ("injection", "fg:ansired bold"),
+    ]
+)
 
 
-def _review_label(row: ReviewRow) -> str:
-    """Build one checkbox label for the review list."""
-    sign = "+" if row.is_inflow else "-"
-    prefix = INJECTION_LABEL_PREFIX if row.flagged else ""
-    suffix = " (new payee)" if row.new_payee else ""
-    if row.duplicate:
-        # On its own line, because a narrow terminal cuts off the end of a long one.
-        suffix += f"\n{DUPLICATE_LINE_PREFIX}{row.duplicate}"
+def _cut(text: str, width: int, keep_end: bool = False) -> str:
+    """Shorten text to a width in terminal columns, marking the cut with an ellipsis."""
+    if get_cwidth(text) <= width:
+        return text
+    kept: list[str] = []
+    room = width - 1
+    for char in reversed(text) if keep_end else text:
+        room -= get_cwidth(char)
+        if room < 0:
+            break
+        kept.append(char)
+    return "…" + "".join(reversed(kept)) if keep_end else "".join(kept) + "…"
+
+
+def _pad(text: str, width: int) -> str:
+    return text + " " * (width - get_cwidth(text))
+
+
+def _short_date(iso: str) -> str:
+    """ "Dec 29", with the year only when the date is far enough off to be unclear."""
+    day = date.fromisoformat(iso)
+    text = f"{day:%b} {day.day:>2}"
+    return text if abs((day - local_today()).days) <= 180 else f"{text}, {day.year}"
+
+
+def _signed_amount(row: ReviewRow) -> str:
+    return f"{'+' if row.is_inflow else '-'}${row.amount:,.2f}"
+
+
+class _Columns(NamedTuple):
+    """Column widths for a set of rows. sender is 0 when the senders go below the rows."""
+
+    date: int
+    payee: int
+    amount: int
+    account: int
+    sender: int
+
+
+def _fit_columns(rows: list[ReviewRow], room: int, show_sender: bool) -> _Columns:
+    """Pick column widths that fit in `room` terminal columns.
+
+    When space runs out, the sender shrinks first, then the payee. If that isn't
+    enough, the senders move below the rows, where there's space to read them.
+    """
+
+    def widest(texts: Iterable[str]) -> int:
+        return max(get_cwidth(text) for text in texts)
+
+    day = widest(_short_date(row.date) for row in rows)
+    amount = widest(_signed_amount(row) for row in rows)
+    account = widest(row.account for row in rows)
+    payee = min(widest(_printable(row.payee) for row in rows), MAX_TEXT_WIDTH)
+    sender = min(widest(_printable(row.sender_domain) for row in rows), MAX_TEXT_WIDTH)
+    room -= day + amount + account + 6  # two spaces after the date, payee, and amount
+
+    if show_sender:
+        least_payee = min(payee, MIN_TEXT_WIDTH)
+        least_sender = min(sender, MIN_TEXT_WIDTH)
+        if least_payee + least_sender + 2 <= room:
+            sender = max(least_sender, min(sender, room - 2 - payee))
+            return _Columns(day, min(payee, room - 2 - sender), amount, account, sender)
+    return _Columns(day, max(min(payee, room), 8), amount, account, 0)
+
+
+def _row_text(row: ReviewRow, columns: _Columns) -> str:
+    """The date, payee, amount, and account of one row, lined up with the others."""
+    payee = _cut(_printable(row.payee), columns.payee)
     return (
-        f"{prefix}{row.date} | {row.payee[:30]:<30} | {sign}${row.amount:.2f} | "
-        f"{row.account} | from {row.sender_domain[:30]} (score: {row.score}){suffix}"
+        f"{_pad(_short_date(row.date), columns.date)}  {_pad(payee, columns.payee)}  "
+        f"{_signed_amount(row):>{columns.amount}}  {_pad(row.account, columns.account)}"
+    ).rstrip()
+
+
+def _review_title(row: ReviewRow, columns: _Columns, width: int) -> list[tuple[str, str]]:
+    """One entry in the review list, as (style, text) pieces.
+
+    Anything unusual goes on its own line below the row: a possible injection, a
+    lookalike, or a scheduled transaction, a new payee, or a score under 10.
+    """
+    text = _row_text(row, columns)
+    sender = _printable(row.sender_domain)
+    pieces = [("", text)]
+    notes: list[tuple[str, str]] = []
+    if columns.sender:
+        # Keep the end: it holds the registered domain, the part that can't be faked
+        end = columns.date + columns.payee + columns.amount + columns.account + 8
+        cut = _cut(sender, columns.sender, keep_end=True)
+        pieces = [("", _pad(text, end)), ("class:sender", cut)]
+    if row.flagged:
+        notes.append(("class:injection", INJECTION_NOTE))
+    if row.duplicate:
+        notes.append(("class:duplicate", _printable(row.duplicate)))
+    extras = [] if columns.sender else [f"from {sender}"]
+    if row.scheduled:
+        extras.append("scheduled transaction")
+    if row.new_payee:
+        extras.append("new payee")
+    if row.score < 10:
+        extras.append(f"score {row.score}/10")
+    if extras:
+        notes.append(("class:note", ", ".join(extras)))
+
+    indent = " " * (REVIEW_INDENT + columns.date + 2)
+    for style, note in notes:
+        for line in textwrap.wrap(note, max(width - len(indent) - 1, 20)):
+            pieces.append((style, f"\n{indent}{line}"))
+    return pieces
+
+
+def _review_help(width: int) -> str:
+    """What the keys do, wrapped to the terminal: the prompt cuts off longer lines."""
+    lines = (
+        "Unchecked ones won't be offered again.",
+        "space: check or uncheck, a: all, enter: import, ctrl-c: quit and decide later",
     )
+    wrapped = [part for line in lines for part in textwrap.wrap(line, max(width - 2, 20))]
+    return "".join(f"\n {line}" for line in wrapped) + "\n"
+
+
+def _log_rows(rows: list[tuple[ReviewRow, str]]) -> None:
+    """Print rows as an indented table, each with a note after it if it has one."""
+    room = shutil.get_terminal_size().columns - 3
+    columns = _fit_columns([row for row, _ in rows], room, show_sender=False)
+    for row, note in rows:
+        log.info("  %s%s", _row_text(row, columns), f"  ({note})" if note else "")
+
+
+def _inbox_summary(total: int, new: int, parts: list[tuple[int, str]]) -> str:
+    """Such as "46 emails in the inbox, 3 new: 2 to review, 1 not a transaction"."""
+    summary = f"{_count(total, 'email')} in the inbox, {new or 'none'} new"
+    shown = ", ".join(f"{number} {what}" for number, what in parts if number)
+    return f"{summary}: {shown}" if shown else summary
 
 
 def select_transactions_interactive(
@@ -2965,8 +3197,8 @@ def select_transactions_interactive(
     """Show interactive checkbox selection for pending transactions.
 
     Each row shows the sender's domain. A row whose email Claude flagged as
-    trying to instruct it starts unchecked and carries a "[!]" prefix. A likely
-    duplicate also starts unchecked, and any lookalike is named below the row.
+    trying to instruct it starts unchecked and says so. A likely duplicate also
+    starts unchecked, and any lookalike is named below the row.
 
     Args:
         pending: List of pending transactions to select from.
@@ -2981,12 +3213,16 @@ def select_transactions_interactive(
     if not pending:
         return pending
 
+    _status()
+    rows = [display_data[txn.email_id] for txn in pending]
+
     # questionary/prompt_toolkit need a real terminal. Without one they raise
     # an opaque OSError from deep inside the asyncio event loop, so check up
     # front. Bailing out here leaves the run untouched: nothing is imported and
     # nothing is marked processed, and the classifications cached earlier in
     # this run mean the next interactive run reaches this point quickly.
     if not sys.stdin.isatty():
+        _log_rows([(row, "") for row in rows])
         log.warning(
             "No terminal attached, so the selection prompt cannot be shown. "
             "%d transaction(s) are ready to import - run the script from an "
@@ -3004,31 +3240,36 @@ def select_transactions_interactive(
     common.INDICATOR_SELECTED = "[X]"  # pyright: ignore[reportPrivateImportUsage]
     common.INDICATOR_UNSELECTED = "[ ]"  # pyright: ignore[reportPrivateImportUsage]
 
-    # Build choices with transaction details
-    choices = []
-    for txn in pending:
-        row = display_data[txn.email_id]
-        choices.append(
-            questionary.Choice(
-                title=_review_label(row),
-                value=txn.email_id,
-                checked=not (row.flagged or row.likely_duplicate),
-            )
+    width = shutil.get_terminal_size().columns
+    columns = _fit_columns(rows, width - REVIEW_INDENT - 1, show_sender=True)
+    choices = [
+        questionary.Choice(
+            title=_review_title(row, columns, width),
+            value=txn.email_id,
+            checked=not (row.flagged or row.likely_duplicate),
         )
+        for txn, row in zip(pending, rows, strict=True)
+    ]
 
-    # Show checkbox selection
-    print("[X] = import, [ ] = skip")
-    print()
-    selected_ids = questionary.checkbox(
-        "Select transactions to import:",
-        choices=choices,
-        instruction="(space: toggle, a: all, enter: confirm)",
-    ).ask()
-
-    if selected_ids is None:  # User cancelled (Ctrl+C)
+    try:
+        selected_ids = questionary.checkbox(
+            f"Import {'this transaction' if len(rows) == 1 else f'these {len(rows)} transactions'}?",
+            choices=choices,
+            qmark="\n",  # a blank line above, erased with the rest
+            instruction=_review_help(width),
+            style=REVIEW_STYLE,
+            # The results replace the list, so don't leave the question behind
+            erase_when_done=True,
+        ).unsafe_ask()
+    except KeyboardInterrupt:
         return None
 
     return [txn for txn in pending if txn.email_id in selected_ids]
+
+
+# =============================================================================
+# Running an Import
+# =============================================================================
 
 
 def process_emails(force: bool = False):
@@ -3078,7 +3319,10 @@ def process_emails(force: bool = False):
         print('Example: "accounts": [{"name": "My Card", "ynab_id": "abc-123", "default": true}]')
         return
 
-    _process_emails_impl(force=force)
+    try:
+        _process_emails_impl(force=force)
+    finally:
+        _status()
 
 
 def _process_emails_impl(force: bool):
@@ -3104,7 +3348,7 @@ def _process_emails_impl(force: bool):
         log.warning("Cache backfill failed (will retry next run): %s", e)
 
     if force:
-        log.info("*** FORCE MODE: Will bypass YNAB duplicate detection ***")
+        log.info("Force mode: reprocessing every email, without YNAB's duplicate detection")
 
     # Create Anthropic client once (reused for all emails)
     client = anthropic.Anthropic(api_key=CONFIG["anthropic_api_key"])
@@ -3116,12 +3360,11 @@ def _process_emails_impl(force: bool):
 
     # Verify Fastmail is reachable before doing real work, then YNAB, by reading
     # the payees to match merchant names against
-    log.info("Checking API connectivity...")
+    _status("Checking Fastmail and YNAB...")
     check_api_health(CONFIG["fastmail_token"])
     payees = load_payees_or_exit()
-    log.info("All APIs reachable.")
     payee_names = list(payees)
-    log.info("Using %d YNAB payees for matching", len(payee_names))
+    log.info("Using %d YNAB payees for matching", len(payee_names), extra=FILE_ONLY)
     if len(payee_names) > MAX_PROMPT_PAYEES:
         log.warning(
             "%d YNAB payees exceeds MAX_PROMPT_PAYEES (%d); %d payees at the end of the sort "
@@ -3132,9 +3375,9 @@ def _process_emails_impl(force: bool):
         )
 
     # Fetch recent emails from Fastmail
-    log.info("Fetching emails from inbox...")
+    _status("Reading the inbox...")
     emails = fetch_recent_emails(CONFIG["fastmail_token"])
-    log.info("Found %d emails in Inbox", len(emails))
+    log.info("Found %d emails in Inbox", len(emails), extra=FILE_ONLY)
 
     # Statistics counters
     receipts_added = 0  # New transactions created in YNAB
@@ -3176,10 +3419,11 @@ def _process_emails_impl(force: bool):
 
     unclassified = [email for email in unprocessed if email.id not in outcomes]
     if unclassified:
-        log.info("Classifying %d email(s)...", len(unclassified))
+        log.info("Classifying %d email(s)...", len(unclassified), extra=FILE_ONLY)
         started = time.monotonic()
         outcomes |= _classify_emails(unclassified, client, payee_names)
-        log.info("Claude finished in %.0f seconds.", time.monotonic() - started)
+        log.info("Claude finished in %.0f seconds.", time.monotonic() - started, extra=FILE_ONLY)
+        _status()
 
     # In inbox order, whatever order Claude finished in
     for email in unprocessed:
@@ -3312,6 +3556,7 @@ def _process_emails_impl(force: bool):
                 sign,
                 result.amount,
                 account.name,
+                extra=FILE_ONLY,
             )
 
             if not is_new_payee and final_payee != result.merchant:
@@ -3328,6 +3573,7 @@ def _process_emails_impl(force: bool):
                 sender_domain=sender_domain(email.from_email),
                 flagged=result.contains_instructions_to_ai,
                 new_payee=is_new_payee,
+                scheduled=use_scheduled_api,
             )
 
             # Generate import_id for YNAB deduplication (not used for scheduled)
@@ -3355,11 +3601,30 @@ def _process_emails_impl(force: bool):
             log.debug("Traceback:\n%s", traceback.format_exc())
             errors += 1
 
-    # Console summary of email processing
-    if below_threshold:
-        log.info("Skipped %d below threshold", below_threshold)
-    if untracked_skipped:
-        log.info("Skipped %d untracked-card receipt(s)", untracked_skipped)
+    # Every new email lands in exactly one of these counts
+    to_review = len(pending_transactions)
+    unusable = len(non_receipt_emails) - below_threshold - untracked_skipped
+    log.info(
+        "%s",
+        _inbox_summary(
+            len(emails),
+            len(unprocessed),
+            [
+                (to_review, "to review"),
+                (
+                    below_threshold,
+                    "not a transaction" if below_threshold == 1 else "not transactions",
+                ),
+                (untracked_skipped, "on an untracked card"),
+                (unusable, "unusable (see the log file)"),
+                (errors, "failed"),
+                (
+                    len(unprocessed) - to_review - len(non_receipt_emails) - errors,
+                    "left for the next run",
+                ),
+            ],
+        ),
+    )
 
     # Mark non-receipt emails as processed
     for email_id in non_receipt_emails:
@@ -3367,10 +3632,11 @@ def _process_emails_impl(force: bool):
 
     # Interactive selection of transactions
     if not pending_transactions:
-        log.info("No transactions to review.")
+        log.info("Nothing to review.")
         return
 
     # Look for transactions YNAB already has, so they can start unchecked
+    _status("Checking YNAB for duplicates...")
     existing = load_existing_rows_or_exit(pending_transactions)
     duplicate_matches = find_duplicates(pending_transactions, transaction_display_data, existing)
     for email_id, match in duplicate_matches.items():
@@ -3379,7 +3645,7 @@ def _process_emails_impl(force: bool):
         )
     likely_count = sum(match.likely for match in duplicate_matches.values())
     if likely_count:
-        log.info("%d likely duplicate(s) start unchecked; check any that aren't.", likely_count)
+        log.info("%d likely duplicate(s) start unchecked", likely_count, extra=FILE_ONLY)
 
     original_pending = pending_transactions.copy()
     result = select_transactions_interactive(pending_transactions, transaction_display_data)
@@ -3387,20 +3653,19 @@ def _process_emails_impl(force: bool):
     if result is None:
         # Ctrl+C (preview mode) or no TTY to prompt on. Either way, don't mark
         # anything as processed, so the next run re-offers these transactions.
-        log.info("No emails marked as processed.")
+        log.info("Nothing imported. The next run will offer the same transactions again.")
         return
 
     pending_transactions = result
 
     # Mark skipped transactions as processed (user explicitly confirmed)
     selected_ids = {txn.email_id for txn in pending_transactions}
-    skipped_count = 0
-    for txn in original_pending:
-        if txn.email_id not in selected_ids:
-            mark_processed(txn.email_id, is_receipt=True, ynab_id=None, run_id=run_id)
-            skipped_count += 1
-    if skipped_count:
-        log.info("Marked %d skipped transaction(s) as processed.", skipped_count)
+    left_out = [txn.email_id for txn in original_pending if txn.email_id not in selected_ids]
+    for email_id in left_out:
+        mark_processed(email_id, is_receipt=True, ynab_id=None, run_id=run_id)
+    if left_out:
+        log.info("Left out %d, which won't be offered again", len(left_out), extra=HEADING)
+        _log_rows([(transaction_display_data[email_id], "") for email_id in left_out])
 
     # A record of how good the duplicate check is: was each match really left out?
     for email_id, match in duplicate_matches.items():
@@ -3413,7 +3678,7 @@ def _process_emails_impl(force: bool):
         )
 
     if not pending_transactions:
-        log.info("No transactions selected. Marked skipped emails as processed.")
+        log.info("Nothing selected, so nothing was imported.", extra=HEADING)
         return
 
     # Every transaction still selected is wanted, lookalike or not, so don't let
@@ -3426,7 +3691,10 @@ def _process_emails_impl(force: bool):
         if not txn.is_scheduled and (lookalike := merge_risk(txn, can_merge)):
             txn.import_id = None
             log.info(
-                "  Keeping %s separate from a lookalike: %s", txn.payee_name, _describe(lookalike)
+                "  Keeping %s separate from a lookalike: %s",
+                txn.payee_name,
+                _describe(lookalike),
+                extra=FILE_ONLY,
             )
 
     # Transactions with an import_id go first: if one times out, that ID makes a
@@ -3434,14 +3702,13 @@ def _process_emails_impl(force: bool):
     # also matters to YNAB, which can merge an import into a plain one sent earlier.
     regular = [t for t in pending_transactions if not t.is_scheduled and t.import_id]
     separate = [t for t in pending_transactions if not t.is_scheduled and not t.import_id]
-    log.info(
-        "Creating %d transaction(s) in YNAB. If it needs a fresh backup first, this can take "
-        "15 seconds or more...",
-        len(pending_transactions),
-    )
+    adding = f"Adding {_count(len(pending_transactions), 'transaction')} to YNAB"
+    log.info("%s", adding, extra=FILE_ONLY)
+    _status(f"{adding} (15 seconds or more if it needs a fresh backup first)...")
     batches = [regular[i : i + YNAB_BATCH_SIZE] for i in range(0, len(regular), YNAB_BATCH_SIZE)]
     batches += [[txn] for txn in separate + scheduled]
     op_ids: list[str] = []
+    result_notes: dict[str, str] = {}  # What to say beside a row in the results, by email_id
     unsent = len(pending_transactions)
     for batch in batches:
         if batch[0].is_scheduled:
@@ -3467,13 +3734,15 @@ def _process_emails_impl(force: bool):
                 continue
             created_email_ids.append(txn.email_id)
             if status == "matched":
-                log.info("  Merged into a transaction you entered: %s", txn.payee_name)
+                log.info("  Merged: %s", ynab_id, extra=FILE_ONLY)
+                result_notes[txn.email_id] = "merged into one you entered"
                 merged += 1
             elif txn.is_scheduled:
-                log.info("  Created scheduled for %s: %s", txn.date, ynab_id)
+                log.info("  Created scheduled for %s: %s", txn.date, ynab_id, extra=FILE_ONLY)
+                result_notes[txn.email_id] = "scheduled"
                 scheduled_added += 1
             else:
-                log.info("  Created: %s", ynab_id)
+                log.info("  Created: %s", ynab_id, extra=FILE_ONLY)
                 receipts_added += 1
         if write.stopped:
             break
@@ -3483,65 +3752,28 @@ def _process_emails_impl(force: bool):
     # Complete the run
     complete_run(run_id, receipts_added + scheduled_added)
 
-    # Print transaction summary table
+    # Show what's in YNAB now, and how to undo it (the emails stay archived and processed)
     if created_email_ids:
-        # Build list of transactions to display
-        display_transactions = [
-            transaction_display_data[email_id]
-            for email_id in created_email_ids
-            if email_id in transaction_display_data
-        ]
-
-        if display_transactions:
-            log.info("Transactions imported:")
-
-            # Calculate column widths
-            max_payee_len = max(len(row.payee) for row in display_transactions)
-            payee_width = max(max_payee_len, 5)  # minimum "Payee" header width
-            max_acct_len = max(len(row.account) for row in display_transactions)
-            acct_width = max(max_acct_len, 7)  # minimum "Account" header width
-
-            # Print header
-            log.info(
-                "%-10s  %-*s  %9s  %-*s  %5s",
-                "Date",
-                payee_width,
-                "Payee",
-                "Amount",
-                acct_width,
-                "Account",
-                "Score",
-            )
-            log.info(
-                "%s  %s  %s  %s  %s",
-                "-" * 10,
-                "-" * payee_width,
-                "-" * 9,
-                "-" * acct_width,
-                "-" * 5,
-            )
-
-            # Print rows
-            for row in display_transactions:
-                sign = "+" if row.is_inflow else "-"
-                amount_str = f"{sign}${row.amount:.2f}"
-                log.info(
-                    "%-10s  %-*s  %9s  %-*s  %5d",
-                    row.date,
-                    payee_width,
-                    row.payee,
-                    amount_str,
-                    acct_width,
-                    row.account,
-                    row.score,
-                )
+        added = _count(len(created_email_ids), "transaction")
+        log.info("Added %s to YNAB", added, extra=HEADING)
+        _log_rows(
+            [
+                (transaction_display_data[email_id], result_notes.get(email_id, ""))
+                for email_id in created_email_ids
+            ]
+        )
+    if op_ids:
+        log.info("To undo this import in YNAB", extra=HEADING)
+        for op_id in reversed(op_ids):
+            log.info("  ynab ops undo %s", op_id)
 
     # Archive processed emails in Fastmail
     if created_email_ids:
+        _status("Archiving the emails in Fastmail...")
         try:
             archived = archive_fastmail_emails(CONFIG["fastmail_token"], created_email_ids)
             if archived == len(created_email_ids):
-                log.info("Archived %d email(s) in Fastmail", archived)
+                log.info("Archived %s in Fastmail", _count(archived, "email"), extra=HEADING)
             elif archived > 0:
                 log.warning(
                     "Archived %d of %d email(s) in Fastmail",
@@ -3554,13 +3786,7 @@ def _process_emails_impl(force: bool):
             log.warning("Could not archive emails in Fastmail: %s", e)
             log.debug("Traceback:\n%s", traceback.format_exc())
 
-    # Print how to undo it (the emails stay archived and processed)
-    if op_ids:
-        log.info("To undo this import in YNAB:")
-        for op_id in reversed(op_ids):
-            log.info("  ynab ops undo %s", op_id)
-
-    # Print summary statistics
+    # Summary statistics, for the log file
     archived_msg = f", {archived} archived" if archived else ""
     scheduled_msg = f", {scheduled_added} scheduled" if scheduled_added else ""
     merged_msg = f", {merged} merged" if merged else ""
@@ -3574,6 +3800,7 @@ def _process_emails_impl(force: bool):
         cached,
         errors,
         archived_msg,
+        extra=FILE_ONLY,
     )
 
 
